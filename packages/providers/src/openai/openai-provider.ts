@@ -14,12 +14,20 @@ import {
   LLMError,
 } from '@syntra/core';
 import { CredentialStore } from '@syntra/config';
+import { ProviderRetryConfig, executeWithProviderRetry } from '../retry-helper.js';
+import {
+  OpenAIToolCallAccumulator,
+  extractOpenAIToolCalls,
+  toOpenAIMessages,
+  toOpenAITools,
+} from './openai-compatible.js';
 
 export interface OpenAIProviderOptions {
   apiKey?: string;
   credentialStore?: CredentialStore;
   baseURL?: string;
   organization?: string;
+  retry?: ProviderRetryConfig;
 }
 
 export class OpenAIProvider implements LLMProvider {
@@ -30,12 +38,14 @@ export class OpenAIProvider implements LLMProvider {
   private credentialStore?: CredentialStore;
   private baseURL?: string;
   private organization?: string;
+  private retry?: ProviderRetryConfig;
 
   constructor(options: OpenAIProviderOptions = {}) {
     this.explicitApiKey = options.apiKey;
     this.credentialStore = options.credentialStore;
     this.baseURL = options.baseURL;
     this.organization = options.organization;
+    this.retry = options.retry;
   }
 
   private async getApiKey(): Promise<string> {
@@ -126,30 +136,33 @@ export class OpenAIProvider implements LLMProvider {
   public async generate(request: LLMRequest): Promise<LLMResponse> {
     try {
       const client = await this.getClient();
-      const messages: OpenAI.ChatCompletionMessageParam[] = request.messages.map((m) => {
-        if (m.role === 'system') {
-          return { role: 'system', content: m.content, name: m.name };
-        }
-        if (m.role === 'assistant') {
-          return { role: 'assistant', content: m.content, name: m.name };
-        }
-        return { role: 'user', content: m.content, name: m.name };
-      });
+      const messages = toOpenAIMessages(request.messages);
+      const tools = toOpenAITools(request.tools);
 
-      const completion = await client.chat.completions.create(
-        {
-          model: request.model,
-          messages,
-          temperature: request.temperature,
-          max_completion_tokens: request.maxOutputTokens,
-        },
+      const completion = await executeWithProviderRetry(
+        () =>
+          client.chat.completions.create(
+            {
+              model: request.model,
+              messages,
+              temperature: request.temperature,
+              max_completion_tokens: request.maxOutputTokens,
+              ...(tools ? { tools } : {}),
+            },
+            {
+              signal: request.signal,
+            }
+          ),
         {
           signal: request.signal,
+          mapError: (err) => this.mapError(err),
+          retry: this.retry,
         }
       );
 
       const choice = completion.choices[0];
       const content = choice?.message?.content ?? '';
+      const toolCalls = extractOpenAIToolCalls(choice?.message?.tool_calls);
 
       return {
         content,
@@ -160,6 +173,7 @@ export class OpenAIProvider implements LLMProvider {
           outputTokens: completion.usage?.completion_tokens,
           totalTokens: completion.usage?.total_tokens,
         },
+        ...(toolCalls ? { toolCalls } : {}),
       };
     } catch (err: unknown) {
       throw this.mapError(err);
@@ -178,29 +192,31 @@ export class OpenAIProvider implements LLMProvider {
       throw error;
     }
 
-    const messages: OpenAI.ChatCompletionMessageParam[] = request.messages.map((m) => {
-      if (m.role === 'system') {
-        return { role: 'system', content: m.content, name: m.name };
-      }
-      if (m.role === 'assistant') {
-        return { role: 'assistant', content: m.content, name: m.name };
-      }
-      return { role: 'user', content: m.content, name: m.name };
-    });
+    const messages = toOpenAIMessages(request.messages);
+    const tools = toOpenAITools(request.tools);
 
     let streamResponse: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
     try {
-      streamResponse = await client.chat.completions.create(
-        {
-          model: request.model,
-          messages,
-          temperature: request.temperature,
-          max_completion_tokens: request.maxOutputTokens,
-          stream: true,
-          stream_options: { include_usage: true },
-        },
+      streamResponse = await executeWithProviderRetry(
+        () =>
+          client.chat.completions.create(
+            {
+              model: request.model,
+              messages,
+              temperature: request.temperature,
+              max_completion_tokens: request.maxOutputTokens,
+              ...(tools ? { tools } : {}),
+              stream: true,
+              stream_options: { include_usage: true },
+            },
+            {
+              signal: request.signal,
+            }
+          ),
         {
           signal: request.signal,
+          mapError: (err) => this.mapError(err),
+          retry: this.retry,
         }
       );
     } catch (err: unknown) {
@@ -212,6 +228,7 @@ export class OpenAIProvider implements LLMProvider {
     let accumulatedContent = '';
     let totalPromptTokens = 0;
     let totalCompletionTokens = 0;
+    const toolAccumulator = new OpenAIToolCallAccumulator();
 
     try {
       for await (const chunk of streamResponse) {
@@ -219,7 +236,8 @@ export class OpenAIProvider implements LLMProvider {
           throw new CancellationError('Generation cancelled.', { provider: this.id });
         }
 
-        const delta = chunk.choices[0]?.delta?.content;
+        const choiceDelta = chunk.choices[0]?.delta;
+        const delta = choiceDelta?.content;
         if (delta) {
           accumulatedContent += delta;
           yield {
@@ -228,10 +246,19 @@ export class OpenAIProvider implements LLMProvider {
           };
         }
 
+        if (choiceDelta?.tool_calls) {
+          toolAccumulator.push(choiceDelta.tool_calls);
+        }
+
         if (chunk.usage) {
           totalPromptTokens = chunk.usage.prompt_tokens ?? totalPromptTokens;
           totalCompletionTokens = chunk.usage.completion_tokens ?? totalCompletionTokens;
         }
+      }
+
+      const toolCalls = toolAccumulator.finalize();
+      for (const call of toolCalls) {
+        yield { type: 'tool.call', call };
       }
 
       const usage = {
@@ -254,6 +281,7 @@ export class OpenAIProvider implements LLMProvider {
           model: request.model,
           provider: this.id,
           usage,
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
         },
       };
     } catch (err: unknown) {

@@ -1,214 +1,219 @@
-# agent-syntra
-# Syntra
+# Syntra (`agent-syntra`)
 
-> Local-first autonomous intelligence runtime for your terminal.
+> Local-first autonomous agent runtime and CLI platform for your terminal.
 
-Syntra currently provides a provider-independent terminal interface for interacting with multiple LLM providers using real-time streaming.
-
-This is the foundation for the future Syntra autonomous agent runtime.
+Syntra connects your terminal to **OpenAI**, **Anthropic**, **Google Gemini**, **Groq**, and **local Ollama** through a clean, provider-agnostic architecture — complete with live word-by-word token streaming, syntax-highlighted code frames, encrypted local credential storage, workspace-contained file & shell tools, risk-based interactive permissions, and a multi-turn `AgentRuntime`.
 
 ---
 
-## Features (Phase 1)
+## Documentation Hub (Start Here)
 
-- ⚡ **Local-First & Fast**: Built with Node.js 22+, TypeScript, and modern ESM.
-- 🔄 **Streaming-First Architecture**: Real-time token streaming using typed `AsyncIterable<LLMStreamEvent>`.
-- 🔌 **Provider-Agnostic**: First-class adapters for **OpenAI**, **Anthropic**, and **Google Gemini** (Gemini 3.8 Flash and 2.5 models), with simple extensibility for Ollama, Groq, and local models.
-- 🎛️ **Interactive setup**: Arrow-key radios, checkbox provider selection, masked secrets, and a Claude Code-style chat prompt.
-- 🛡️ **Secure Credentials**: Credentials stored separately from configuration, supporting environment variables and AES-256-GCM local storage with strict `0600` POSIX permissions and automated secret redaction.
-- 💬 **Interactive Terminal REPL**: Full developer chat experience with responsive cancellation (`Ctrl+C`), in-memory conversation history, and slash commands.
-- 📊 **Token & Status Monitoring**: Real-time tracking of prompt, completion, and total token usage.
-- 🧪 **Offline & Deterministic Testing**: Zero-network test suite leveraging `MockLLMProvider` and contract testing.
+New to the codebase? Follow the guided reading path in **[docs/INDEX.md](./docs/INDEX.md)**:
+
+- **Big Picture**: [Architecture Overview](./docs/architecture.md) · [Phase 1 Milestone](./docs/phase-1.md) · [Phase 2 Milestone](./docs/phase-2.md)
+- **Feature Guides (User Flow + Sequence + JSON Data Flow)**:
+  - [Onboarding & Encrypted Credentials](./docs/features/onboarding-and-credentials.md)
+  - [Interactive Chat & Live Streaming](./docs/features/interactive-chat-and-streaming.md)
+  - [Tool Calling & Agent Loop](./docs/features/tool-calling-and-agent-loop.md)
+  - [Workspace Boundary & Shell Safety](./docs/features/workspace-and-shell-safety.md)
+  - [CLI Commands & Configuration](./docs/features/cli-commands-and-config.md)
+- **Module Architecture Guides (Package Deep-Dives)**:
+  - [`@syntra/core` — Domain, Tools, Permissions & Runtime](./docs/modules/core.md)
+  - [`@syntra/providers` — Adapter Layer, Registry & Retries](./docs/modules/providers.md)
+  - [`@syntra/config` — Zod Config & AES-256-GCM Credentials](./docs/modules/config.md)
+  - [`@syntra/shared` — Retry, Secret Redaction & Logging](./docs/modules/shared.md)
+  - [`@syntra/cli` — Commands, REPL, Input Editor & Renderer](./docs/modules/cli.md)
+- **Design Decisions**: [Architecture Decision Records (`docs/adr/`)](./docs/adr/001-typescript-node-runtime.md)
 
 ---
 
-## Prerequisites
+## High-Level Architecture
+
+```mermaid
+flowchart TD
+    User["Developer Terminal"] --> CLI["@syntra/cli (Commander + ChatSession)"]
+    CLI --> Input["TerminalInput (Raw Editor + Tab Cycling)"]
+    CLI --> Renderer["TerminalRenderer (StreamingMarkdown + BoxFrame)"]
+    CLI --> Prompt["TerminalPermissionPrompt"]
+
+    CLI --> Runtime["AgentRuntime (@syntra/core)"]
+    Runtime --> LoopGuard["DuplicateCallDetector"]
+    Runtime --> Executor["ToolExecutor"]
+    Executor --> Perm["PermissionEngine"]
+    Perm --> Prompt
+    Executor --> Tools["9 Builtin Workspace & Shell Tools"]
+    Tools --> Boundary["resolveSafeWorkspacePath (fs.realpath)"]
+
+    Runtime --> Registry["ProviderRegistry (@syntra/providers)"]
+    Registry --> Retry["executeWithProviderRetry (@syntra/shared)"]
+    Retry --> Vendors["OpenAI / Anthropic / Gemini / Groq / Ollama / Mock"]
+
+    CLI --> Config["ConfigManager & CompositeCredentialStore (@syntra/config)"]
+```
+
+---
+
+## Key Features (Phase 1 + Phase 2)
+
+- **Provider-Agnostic Streaming**: Canonical `LLMProvider` contract yielding typed `AsyncIterable<LLMStreamEvent>` events (`response.started`, `content.delta`, `tool.call`, `tool.started`, `tool.completed`, `usage`, `response.completed`, `response.error`).
+- **6 Built-in Adapters**: First-class support for **OpenAI**, **Anthropic**, **Google Gemini**, **Groq**, **Ollama (Local)**, and **MockLLMProvider**, with automatic exponential backoff retries (`withRetry`) on transient `429` / `5xx` errors.
+- **Live Terminal Experience**: Word-by-word prose streaming, fenced code blocks inside rounded box frames with syntax highlighting, arrow-key menus, cursor editing, history recall, and `Tab` completion cycling.
+- **9 Workspace & Shell Tools**: `read_file`, `write_file`, `apply_patch`, `file_exists`, `get_file_info`, `list_directory`, `search_files`, `search_text`, and `run_command`.
+- **Security by Design**:
+  - Symlink-safe workspace boundary (`resolveSafeWorkspacePath` via `fs.realpath`).
+  - Risk-based `PermissionEngine` (`read` auto-allowed, `write` and `execute` require approval).
+  - AES-256-GCM local credential storage (`~/.syntra/credentials.json`, mode `0600`) separate from `config.json`.
+  - Runtime secret redaction across logs, errors, and shell outputs (`@syntra/shared`).
+
+---
+
+## Prerequisites & Installation
 
 - **Node.js**: `22.0.0` or higher
 - **pnpm**: `9.0.0` or higher (`pnpm 11+` recommended)
 
----
-
-## Installation & Getting Started
-
 ```bash
-# Clone the repository
-git clone https://github.com/agent-syntra/syntra.git
-cd agent-syntra
-
-# Install dependencies across all workspace packages
+# 1. Install dependencies across all workspace packages
 pnpm install
 
-# Build all packages
+# 2. Build all packages and CLI bundle
 pnpm build
+
+# 3. Optional: copy environment template if using .env overrides
+cp .env.example .env
 ```
 
 ---
 
-## First-Run Onboarding
+## Quick Start
 
-Run the onboarding wizard to configure your preferred LLM provider:
+### First-Run Setup (`syntra init`)
 
 ```bash
-# Via global link or workspace script
 pnpm syntra init
 ```
 
-You will be prompted to:
-1. Select an AI Provider (`OpenAI`, `Anthropic`, or `Gemini`).
-2. Enter your API Key (masked with `••••••••`, never echoed to stdout or logs).
-3. Validate credentials against provider test endpoints.
-4. Select your default model.
+The interactive wizard configures one or more providers (`Ollama (Local)`, `Groq`, `Gemini`, `OpenAI`, `Anthropic`), validates credentials (`models.list` or Ollama `/api/tags`), and saves your default provider and model to `~/.syntra/config.json`.
 
----
-
-## Interactive Chat
-
-Start an interactive chat session:
+### Interactive Agent Chat (`syntra`)
 
 ```bash
 pnpm syntra
 ```
 
-Example interaction:
+You can also override provider/model per session or run non-interactively:
 
-```text
-   SYNTRA
-
-Autonomous Intelligence Runtime
-
-Provider: OpenAI
-Model:    gpt-4o
-Workspace: /Users/user/project
-
-Type /help for commands.
-
-❯ Explain dependency injection.
-
-◆ Syntra
-
-Dependency injection is a software engineering technique in which an object
-receives other objects that it depends on, rather than creating them itself...
+```bash
+pnpm syntra chat --provider groq --model llama-3.3-70b-versatile
 ```
-
-You can cancel an in-flight response at any time by pressing **`Ctrl+C`**. Syntra will abort the HTTP stream and return to the prompt without crashing your session.
 
 ---
 
-## CLI Commands
+## CLI & Slash Commands
+
+### CLI Subcommands
 
 | Command | Description |
 | :--- | :--- |
-| `syntra` | Starts interactive chat session (runs onboarding if unconfigured) |
-| `syntra init` | Runs the interactive provider and credentials setup wizard |
-| `syntra chat` | Starts chat session (supports `--provider` and `--model` flags) |
-| `syntra config` | Inspects, gets, or updates configuration settings |
-| `syntra providers` | Lists registered providers, model capabilities, and credential status |
-| `syntra models` | Lists available models and capability flags (streaming, tools, vision, reasoning) |
-| `syntra --version` | Prints installed Syntra version |
-| `syntra --help` | Displays available CLI commands |
-| `syntra --debug` | Enables diagnostic logs and stack traces with secret redaction |
+| `syntra` | Launch interactive chat (auto-runs `init` if unconfigured) |
+| `syntra init` | Run the interactive provider & credential setup wizard |
+| `syntra chat [-p provider] [-m model]` | Start chat with optional provider/model overrides |
+| `syntra config [list]` | Show current config dir, file path, and active settings |
+| `syntra config get <key>` | Print a single configuration key |
+| `syntra config set <key> <value>` | Validate and update a configuration setting |
+| `syntra config reset` | Reset `~/.syntra/config.json` to `DEFAULT_CONFIG` |
+| `syntra providers [list]` | Show registered providers, credential status, and models |
+| `syntra providers remove <provider>` | Remove stored local credentials for a provider |
+| `syntra models [-p provider]` | List models, context windows, and capabilities |
+| `syntra --debug` | Enable verbose debug logging and redacted stack traces |
+
+### Interactive Slash Commands
+
+| Command | Action |
+| :--- | :--- |
+| `/help` | Show slash command reference box |
+| `/clear` | Clear in-memory conversation history |
+| `/provider [id]` | Switch active LLM provider interactively or by ID |
+| `/model [id]` | Switch active model interactively or by ID |
+| `/config` | Print active configuration values |
+| `/status` | Display provider, model, workspace, messages, and token usage |
+| `/exit` (or `/quit`) | Close terminal input cleanly and leave the session |
 
 ---
 
-## Interactive Slash Commands
+## Builtin Workspace & Shell Tools
 
-Inside the interactive chat REPL, the following slash commands are available:
-
-- `/help` — Show the command reference guide.
-- `/clear` — Clear the current in-memory conversation history.
-- `/provider` — View and dynamically switch between registered LLM providers.
-- `/model` — View and select from available models for the active provider.
-- `/config` — Display active configuration parameters.
-- `/status` — View active session info and token usage statistics:
-  ```text
-  Syntra Status
-
-  Provider: OpenAI
-  Model:    gpt-4o
-  Workspace: /Users/user/project
-  Messages: 4
-
-  Tokens
-  Input:  1,420
-  Output: 382
-  Total:  1,802
-  ```
-- `/exit` — Cleanly terminate the session.
+| Tool | Risk | Purpose |
+| :--- | :--- | :--- |
+| `read_file` | `read` | Read UTF-8 file contents with optional `startLine` / `endLine` |
+| `file_exists` | `read` | Check whether a path exists inside the workspace |
+| `get_file_info` | `read` | Inspect file/directory type, byte size, and mtime |
+| `list_directory` | `read` | List directory entries (flat or recursive, skipping `.git`/`node_modules`) |
+| `search_files` | `read` | Find files by substring or glob pattern |
+| `search_text` | `read` | Search file lines by substring or regular expression |
+| `write_file` | `write` | Create or overwrite files (auto-creates missing parent directories) |
+| `apply_patch` | `write` | Apply exact search-and-replace edits and emit a unified diff |
+| `run_command` | `execute` | Execute a workspace-scoped shell command (`30s` default timeout, `64 KB` cap) |
 
 ---
 
 ## Environment Variables
 
-Syntra supports standard provider environment variables:
-
 | Variable | Description |
 | :--- | :--- |
-| `OPENAI_API_KEY` | OpenAI API authentication key |
-| `ANTHROPIC_API_KEY` | Anthropic Claude API authentication key |
-| `GEMINI_API_KEY` | Google Gemini API authentication key |
-| `SYNTRA_DEFAULT_PROVIDER` | Override default provider (`openai`, `anthropic`, `gemini`) |
-| `SYNTRA_DEFAULT_MODEL` | Override default model identifier |
-| `SYNTRA_CONFIG_DIR` | Custom directory for configuration (default: `~/.syntra`) |
-| `SYNTRA_DEBUG` | Set to `true` or `1` for verbose diagnostics |
+| `OPENAI_API_KEY` | OpenAI API key |
+| `ANTHROPIC_API_KEY` | Anthropic Claude API key |
+| `GEMINI_API_KEY` | Google Gemini API key |
+| `GROQ_API_KEY` | Groq API key |
+| `OLLAMA_BASE_URL` | Custom Ollama URL (takes precedence over `OLLAMA_HOST`) |
+| `OLLAMA_HOST` | Standard Ollama daemon host/URL (default `http://127.0.0.1:11434`) |
+| `SYNTRA_DEFAULT_PROVIDER` | Override configured default provider |
+| `SYNTRA_DEFAULT_MODEL` | Override configured default model |
+| `SYNTRA_CONFIG_DIR` | Custom directory for `config.json` and `credentials.json` (default `~/.syntra`) |
+| `SYNTRA_DEBUG` | Set `true` or `1` to enable debug logs and `MockLLMProvider` in menus |
 
 ---
 
-## Monorepo Architecture
+## Monorepo Structure
 
 ```text
-syntra/
-│
+agent-syntra/
 ├── apps/
-│   └── cli/                # Syntra CLI executable & Terminal REPL (@syntra/cli)
-│
+│   └── cli/                  # CLI entrypoint, REPL, terminal UI & permission prompt (@syntra/cli)
 ├── packages/
-│   ├── core/               # Canonical domain types, errors & interfaces (@syntra/core)
-│   ├── providers/          # OpenAI, Anthropic, Gemini & Mock adapters (@syntra/providers)
-│   ├── config/             # Zod config schema & CredentialStore (@syntra/config)
-│   └── shared/             # Logger, redaction & retry utilities (@syntra/shared)
-│
-├── docs/                   # Architecture, Provider guides & ADRs
-│   ├── architecture.md
-│   ├── providers.md
-│   ├── phase-1.md
-│   └── adr/
-│
-├── tests/                  # Monorepo unit, streaming & contract tests
-├── .agents/                # Agent architecture definitions & skill specifications
-└── package.json            # pnpm monorepo root
+│   ├── shared/               # Retry backoff, secret redaction, error flattener & logger (@syntra/shared)
+│   ├── core/                 # Domain types, workspace boundary, tools, permissions & AgentRuntime (@syntra/core)
+│   ├── config/               # Zod AppConfig schema & encrypted CredentialStore (@syntra/config)
+│   └── providers/            # ProviderRegistry & 6 LLMProvider adapters (@syntra/providers)
+├── docs/
+│   ├── INDEX.md              # Beginner learning roadmap & documentation map
+│   ├── architecture.md       # System architecture, layers & end-to-end data flow
+│   ├── features/             # Feature-by-feature user flows, sequences & JSON traces
+│   ├── modules/              # Package-by-package module deep-dives
+│   └── adr/                  # Architecture Decision Records (001–011)
+└── tests/                    # 19 Vitest suites (87 offline deterministic tests)
 ```
 
 ---
 
-## Development & Testing
+## Development & Quality Gates
 
 ```bash
-# Install dependencies
-pnpm install
-
-# Run all test suites
-pnpm test
-
-# Run typecheck across all packages
-pnpm typecheck
-
-# Run linter
-pnpm lint
-
-# Build all packages
-pnpm build
+pnpm build       # Compile ESM bundles and .d.ts declarations across all 5 packages
+pnpm typecheck   # Strict TypeScript check (`tsc --noEmit`) across all packages
+pnpm lint        # ESLint check across source and test files
+pnpm test        # Run all 19 Vitest suites (87 tests) offline
 ```
 
 ---
 
 ## Roadmap
 
-- [x] **Phase 1: Foundation** — CLI + TypeScript + LLM Provider APIs + Streaming
-- [ ] **Phase 2: Local Tools & Agent Runtime** — Filesystem tools, sandboxed shell execution, single-agent loops, permission models
-- [ ] **Phase 3: Autonomous Planner** — Goal decomposition, Task DAG, agent state machines, verification checkpoints
-- [ ] **Phase 4: Code Intelligence & Indexing** — Tree-sitter AST, hybrid repository retrieval, context compaction
-- [ ] **Phase 5: Multi-Agent Orchestration & Memory** — Specialized sub-agents, Model Context Protocol (MCP), cross-session persistence
+- [x] **Phase 1: Foundation** — CLI, TypeScript ESM monorepo, 6 LLM provider adapters, live streaming, encrypted credentials
+- [x] **Phase 2: Local Tools & Agent Runtime** — Symlink-safe workspace boundary, 9 builtin tools, tool calling across all adapters, `PermissionEngine`, `DuplicateCallDetector`, and `AgentRuntime`
+- [ ] **Phase 3: Autonomous Planner** — Goal decomposition, task DAG execution, verification checkpoints
+- [ ] **Phase 4: Code Intelligence & Indexing** — AST parsing, repository retrieval, context compaction
+- [ ] **Phase 5: Multi-Agent Orchestration & Memory** — Sub-agents, MCP integration, persistent session memory
 
 ---
 

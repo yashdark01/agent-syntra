@@ -14,11 +14,19 @@ import {
   LLMError,
 } from '@syntra/core';
 import { CredentialStore } from '@syntra/config';
+import { ProviderRetryConfig, executeWithProviderRetry } from '../retry-helper.js';
+import {
+  OpenAIToolCallAccumulator,
+  extractOpenAIToolCalls,
+  toOpenAIMessages,
+  toOpenAITools,
+} from '../openai/openai-compatible.js';
 
 export interface GroqProviderOptions {
   apiKey?: string;
   credentialStore?: CredentialStore;
   baseURL?: string;
+  retry?: ProviderRetryConfig;
 }
 
 export class GroqProvider implements LLMProvider {
@@ -28,11 +36,13 @@ export class GroqProvider implements LLMProvider {
   private explicitApiKey?: string;
   private credentialStore?: CredentialStore;
   private baseURL: string;
+  private retry?: ProviderRetryConfig;
 
   constructor(options: GroqProviderOptions = {}) {
     this.explicitApiKey = options.apiKey;
     this.credentialStore = options.credentialStore;
     this.baseURL = options.baseURL ?? 'https://api.groq.com/openai/v1';
+    this.retry = options.retry;
   }
 
   private async getApiKey(): Promise<string> {
@@ -120,26 +130,33 @@ export class GroqProvider implements LLMProvider {
   public async generate(request: LLMRequest): Promise<LLMResponse> {
     try {
       const client = await this.getClient();
-      const messages: OpenAI.ChatCompletionMessageParam[] = request.messages.map((m) => {
-        if (m.role === 'system') return { role: 'system', content: m.content, name: m.name };
-        if (m.role === 'assistant') return { role: 'assistant', content: m.content, name: m.name };
-        return { role: 'user', content: m.content, name: m.name };
-      });
+      const messages = toOpenAIMessages(request.messages);
+      const tools = toOpenAITools(request.tools);
 
-      const completion = await client.chat.completions.create(
-        {
-          model: request.model,
-          messages,
-          temperature: request.temperature,
-          max_completion_tokens: request.maxOutputTokens,
-        },
+      const completion = await executeWithProviderRetry(
+        () =>
+          client.chat.completions.create(
+            {
+              model: request.model,
+              messages,
+              temperature: request.temperature,
+              max_completion_tokens: request.maxOutputTokens,
+              ...(tools ? { tools } : {}),
+            },
+            {
+              signal: request.signal,
+            }
+          ),
         {
           signal: request.signal,
+          mapError: (err) => this.mapError(err),
+          retry: this.retry,
         }
       );
 
       const choice = completion.choices[0];
       const content = choice?.message?.content ?? '';
+      const toolCalls = extractOpenAIToolCalls(choice?.message?.tool_calls);
 
       const usage = completion.usage
         ? {
@@ -154,6 +171,7 @@ export class GroqProvider implements LLMProvider {
         model: completion.model,
         provider: this.id,
         usage,
+        ...(toolCalls ? { toolCalls } : {}),
       };
     } catch (err: unknown) {
       throw this.mapError(err);
@@ -161,29 +179,42 @@ export class GroqProvider implements LLMProvider {
   }
 
   public async *stream(request: LLMRequest): AsyncIterable<LLMStreamEvent> {
-    const client = await this.getClient();
-
     yield { type: 'response.started' };
 
-    const messages: OpenAI.ChatCompletionMessageParam[] = request.messages.map((m) => {
-      if (m.role === 'system') return { role: 'system', content: m.content, name: m.name };
-      if (m.role === 'assistant') return { role: 'assistant', content: m.content, name: m.name };
-      return { role: 'user', content: m.content, name: m.name };
-    });
+    let client: OpenAI;
+    try {
+      client = await this.getClient();
+    } catch (err: unknown) {
+      const error = this.mapError(err);
+      yield { type: 'response.error', error };
+      throw error;
+    }
+
+    const messages = toOpenAIMessages(request.messages);
+    const tools = toOpenAITools(request.tools);
 
     let streamResponse: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
     try {
-      streamResponse = await client.chat.completions.create(
-        {
-          model: request.model,
-          messages,
-          temperature: request.temperature,
-          max_completion_tokens: request.maxOutputTokens,
-          stream: true,
-          stream_options: { include_usage: true },
-        },
+      streamResponse = await executeWithProviderRetry(
+        () =>
+          client.chat.completions.create(
+            {
+              model: request.model,
+              messages,
+              temperature: request.temperature,
+              max_completion_tokens: request.maxOutputTokens,
+              ...(tools ? { tools } : {}),
+              stream: true,
+              stream_options: { include_usage: true },
+            },
+            {
+              signal: request.signal,
+            }
+          ),
         {
           signal: request.signal,
+          mapError: (err) => this.mapError(err),
+          retry: this.retry,
         }
       );
     } catch (err: unknown) {
@@ -195,6 +226,7 @@ export class GroqProvider implements LLMProvider {
     let accumulatedContent = '';
     let totalPromptTokens = 0;
     let totalCompletionTokens = 0;
+    const toolAccumulator = new OpenAIToolCallAccumulator();
 
     try {
       for await (const chunk of streamResponse) {
@@ -202,7 +234,8 @@ export class GroqProvider implements LLMProvider {
           throw new CancellationError('Generation cancelled.', { provider: this.id });
         }
 
-        const delta = chunk.choices[0]?.delta?.content;
+        const choiceDelta = chunk.choices[0]?.delta;
+        const delta = choiceDelta?.content;
         if (delta) {
           accumulatedContent += delta;
           yield {
@@ -211,10 +244,19 @@ export class GroqProvider implements LLMProvider {
           };
         }
 
+        if (choiceDelta?.tool_calls) {
+          toolAccumulator.push(choiceDelta.tool_calls);
+        }
+
         if (chunk.usage) {
           totalPromptTokens = chunk.usage.prompt_tokens ?? totalPromptTokens;
           totalCompletionTokens = chunk.usage.completion_tokens ?? totalCompletionTokens;
         }
+      }
+
+      const toolCalls = toolAccumulator.finalize();
+      for (const call of toolCalls) {
+        yield { type: 'tool.call', call };
       }
 
       const usage = {
@@ -237,6 +279,7 @@ export class GroqProvider implements LLMProvider {
           model: request.model,
           provider: this.id,
           usage,
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
         },
       };
     } catch (err: unknown) {

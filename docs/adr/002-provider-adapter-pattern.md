@@ -8,9 +8,9 @@ Syntra must support multiple disparate LLM providers (OpenAI, Anthropic, Google 
 
 ## Decision
 We implemented a strict **Hexagonal / Adapter Architecture** and **Provider Registry**:
-1. `@syntra/core` defines a canonical `LLMProvider` interface and vendor-neutral domain types (`LLMMessage`, `LLMRequest`, `LLMResponse`, `ModelInfo`, `LLMStreamEvent`).
-2. `@syntra/providers` implements concrete adapters: `OpenAIProvider`, `AnthropicProvider`, `GeminiProvider`, and `MockLLMProvider`.
-3. A centralized `ProviderRegistry` allows registering, enumerating, and querying providers by identifier.
+1. `@syntra/core` defines a canonical `LLMProvider` interface and vendor-neutral domain types (`LLMMessage`, `LLMRequest`, `LLMResponse`, `ModelInfo`, `LLMStreamEvent`, `ToolDefinition`, `ToolCall`).
+2. `@syntra/providers` implements concrete adapters: `OpenAIProvider`, `AnthropicProvider`, `GeminiProvider`, `GroqProvider`, `OllamaProvider`, and `MockLLMProvider`, sharing `openai-compatible.ts` and `executeWithProviderRetry` (`@syntra/shared`).
+3. A centralized `ProviderRegistry` allows registering, enumerating, and querying providers case-insensitively by identifier.
 4. The application and CLI layers only interact with `LLMProvider` contracts, never touching vendor SDK classes or objects.
 
 ## Alternatives Considered

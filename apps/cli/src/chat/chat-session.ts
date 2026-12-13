@@ -1,4 +1,13 @@
-import { LLMMessage, TokenUsage, CancellationError } from '@syntra/core';
+import {
+  AgentRuntime,
+  CancellationError,
+  LLMMessage,
+  PermissionAuthorizer,
+  TokenUsage,
+  ToolDefinition,
+  ToolExecutor,
+  ToolRegistry,
+} from '@syntra/core';
 import { ProviderRegistry, resolveGeminiModelId } from '@syntra/providers';
 import { ConfigManager, AppConfig } from '@syntra/config';
 import { TerminalRenderer } from '../ui/terminal-renderer.js';
@@ -13,6 +22,8 @@ export interface ChatSessionOptions {
   renderer: TerminalRenderer;
   input: TerminalInput;
   workspaceDir?: string;
+  toolRegistry?: ToolRegistry;
+  permissionAuthorizer?: PermissionAuthorizer;
 }
 
 export class ChatSession {
@@ -22,6 +33,8 @@ export class ChatSession {
   private renderer: TerminalRenderer;
   private input: TerminalInput;
   private slashHandler: SlashCommandHandler;
+  private toolRegistry?: ToolRegistry;
+  private agentRuntime: AgentRuntime;
 
   private activeProviderId: string;
   private activeModelId: string;
@@ -39,6 +52,15 @@ export class ChatSession {
     this.renderer = options.renderer;
     this.input = options.input;
     this.workspaceDir = options.workspaceDir ?? process.cwd();
+    this.toolRegistry = options.toolRegistry;
+    const executor = new ToolExecutor(
+      this.toolRegistry ?? new ToolRegistry(),
+      options.permissionAuthorizer
+    );
+    this.agentRuntime = new AgentRuntime({
+      executor,
+      workspaceRoot: this.workspaceDir,
+    });
 
     this.activeProviderId = this.config.defaultProvider;
     this.activeModelId = this.config.defaultModel;
@@ -156,7 +178,11 @@ export class ChatSession {
     );
     this.activeModelId = resolved;
     this.config = { ...this.config, defaultModel: resolved };
-    await this.configManager.updateConfig({ defaultModel: resolved });
+    try {
+      await this.configManager.updateConfig({ defaultModel: resolved });
+    } catch (err: unknown) {
+      this.renderer.renderError(err);
+    }
   }
 
   private async handleUserPrompt(prompt: string): Promise<void> {
@@ -175,26 +201,59 @@ export class ChatSession {
       }
     } catch (err: unknown) {
       if (err instanceof CancellationError || (err instanceof Error && err.name === 'AbortError')) {
+        this.dropUnansweredUserTurn();
         this.renderer.renderCancellation();
       } else {
+        this.dropUnansweredUserTurn();
         this.renderer.renderError(err);
       }
     } finally {
       this.isGenerating = false;
       this.activeAbortController = null;
+      this.input.resumeReadline();
     }
+  }
+
+  public async submitPrompt(prompt: string): Promise<void> {
+    await this.handleUserPrompt(prompt);
+  }
+
+  private async resolveActiveTools(
+    provider: ReturnType<typeof this.registry.get>
+  ): Promise<ToolDefinition[] | undefined> {
+    if (!this.toolRegistry || this.toolRegistry.list().length === 0) {
+      return undefined;
+    }
+    try {
+      const models = await provider.listModels();
+      const current = models.find((m) => m.id === this.activeModelId);
+      if (current?.capabilities?.tools === false) {
+        return undefined;
+      }
+    } catch {
+      // Ignore model metadata failures and pass tools through
+    }
+    return this.toolRegistry.definitions();
   }
 
   private async streamResponse(
     provider: ReturnType<typeof this.registry.get>,
     signal: AbortSignal
   ): Promise<void> {
-    const stream = provider.stream({
+    const tools = await this.resolveActiveTools(provider);
+    const persistedViaCallback: LLMMessage[] = [];
+
+    const stream = this.agentRuntime.streamTurn({
+      provider,
       model: this.activeModelId,
       messages: this.messages,
+      tools,
       temperature: this.config.temperature,
       maxOutputTokens: this.config.maxOutputTokens,
       signal,
+      onMessage: (msg) => {
+        persistedViaCallback.push(msg);
+      },
     });
 
     const spinner = new Spinner();
@@ -202,6 +261,9 @@ export class ChatSession {
 
     let headerRendered = false;
     let accumulatedText = '';
+    let currentTurnHasDelta = false;
+    let completed = false;
+    const toolNames = new Map<string, string>();
 
     try {
       for await (const event of stream) {
@@ -211,6 +273,11 @@ export class ChatSession {
 
         switch (event.type) {
           case 'response.started': {
+            if (!headerRendered) {
+              spinner.stop();
+              this.renderer.renderAgentHeader();
+              headerRendered = true;
+            }
             break;
           }
 
@@ -220,6 +287,7 @@ export class ChatSession {
               this.renderer.renderAgentHeader();
               headerRendered = true;
             }
+            currentTurnHasDelta = true;
             accumulatedText += event.delta;
             this.renderer.renderDelta(event.delta);
             break;
@@ -230,20 +298,50 @@ export class ChatSession {
             break;
           }
 
-          case 'response.completed': {
+          case 'tool.call': {
+            toolNames.set(event.call.id, event.call.name);
+            break;
+          }
+
+          case 'tool.started': {
             if (!headerRendered) {
               spinner.stop();
               this.renderer.renderAgentHeader();
               headerRendered = true;
-              if (event.response.content) {
-                this.renderer.renderDelta(event.response.content);
-              }
+            }
+            toolNames.set(event.callId, event.name);
+            this.renderer.renderToolStarted(event.name);
+            break;
+          }
+
+          case 'tool.completed': {
+            const name = toolNames.get(event.callId) ?? 'tool';
+            this.renderer.renderToolCompleted(name, event.result.ok, event.result.error);
+            currentTurnHasDelta = false;
+            break;
+          }
+
+          case 'response.completed': {
+            completed = true;
+            if (!headerRendered) {
+              spinner.stop();
+              this.renderer.renderAgentHeader();
+              headerRendered = true;
+            }
+            if (!currentTurnHasDelta && event.response.content) {
+              this.renderer.renderDelta(event.response.content);
+              accumulatedText += event.response.content;
             }
             this.renderer.renderCompletionEnd();
-            this.messages.push({
-              role: 'assistant',
-              content: event.response.content || accumulatedText,
-            });
+            if (persistedViaCallback.length > 0) {
+              this.messages.push(...persistedViaCallback);
+              persistedViaCallback.length = 0;
+            } else {
+              this.messages.push({
+                role: 'assistant',
+                content: event.response.content || accumulatedText,
+              });
+            }
             break;
           }
 
@@ -253,8 +351,31 @@ export class ChatSession {
           }
         }
       }
+
+      if (!completed && (persistedViaCallback.length > 0 || accumulatedText)) {
+        if (!headerRendered) {
+          spinner.stop();
+          this.renderer.renderAgentHeader();
+        }
+        this.renderer.renderCompletionEnd();
+        if (persistedViaCallback.length > 0) {
+          this.messages.push(...persistedViaCallback);
+        } else {
+          this.messages.push({
+            role: 'assistant',
+            content: accumulatedText,
+          });
+        }
+      }
     } finally {
       spinner.stop();
+    }
+  }
+
+  private dropUnansweredUserTurn(): void {
+    const last = this.messages[this.messages.length - 1];
+    if (last?.role === 'user') {
+      this.messages.pop();
     }
   }
 
@@ -275,7 +396,7 @@ export class ChatSession {
 
       spinner.stop();
       this.renderer.renderAgentHeader();
-      this.renderer.renderDelta(response.content);
+      this.renderer.renderMarkdown(response.content);
       this.renderer.renderCompletionEnd();
 
       this.messages.push({ role: 'assistant', content: response.content });

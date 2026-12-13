@@ -1,7 +1,50 @@
 import { Command } from 'commander';
 import pc from 'picocolors';
-import { ConfigManager } from '@syntra/config';
+import {
+  AppConfigKey,
+  ConfigManager,
+  DEFAULT_CONFIG,
+  isAppConfigKey,
+} from '@syntra/config';
+import { InvalidConfigurationError } from '@syntra/core';
 import { TerminalRenderer } from '../ui/terminal-renderer.js';
+
+export function parseConfigValue(key: AppConfigKey, rawValue: string): string | boolean | number {
+  const trimmed = rawValue.trim();
+
+  switch (key) {
+    case 'defaultProvider':
+    case 'defaultModel': {
+      if (!trimmed) {
+        throw new InvalidConfigurationError(`Configuration key '${key}' cannot be empty.`);
+      }
+      return trimmed;
+    }
+
+    case 'streaming': {
+      const lower = trimmed.toLowerCase();
+      if (lower === 'true') return true;
+      if (lower === 'false') return false;
+      throw new InvalidConfigurationError(
+        `Invalid boolean value '${rawValue}' for 'streaming'. Use 'true' or 'false'.`
+      );
+    }
+
+    case 'temperature':
+    case 'maxOutputTokens': {
+      if (!trimmed) {
+        throw new InvalidConfigurationError(`Configuration key '${key}' requires a number.`);
+      }
+      const num = Number(trimmed);
+      if (!Number.isFinite(num)) {
+        throw new InvalidConfigurationError(
+          `Invalid numeric value '${rawValue}' for '${key}'.`
+        );
+      }
+      return num;
+    }
+  }
+}
 
 export function registerConfigCommand(
   program: Command,
@@ -60,15 +103,33 @@ export function registerConfigCommand(
     .description('Set a configuration value')
     .action(async (key: string, value: string) => {
       try {
-        let parsedValue: unknown = value;
-        if (value.toLowerCase() === 'true') parsedValue = true;
-        else if (value.toLowerCase() === 'false') parsedValue = false;
-        else if (!isNaN(Number(value))) parsedValue = Number(value);
+        if (!isAppConfigKey(key)) {
+          renderer.renderError(
+            new InvalidConfigurationError(
+              `Unknown configuration key '${key}'. Valid keys: defaultProvider, defaultModel, streaming, temperature, maxOutputTokens.`
+            )
+          );
+          return;
+        }
 
+        const parsedValue = parseConfigValue(key, value);
         await configManager.updateConfig({
           [key]: parsedValue,
         });
         renderer.renderSuccess(`Updated ${key} to ${String(parsedValue)}`);
+        console.log(pc.dim(`Saved to ${configManager.getConfigPath()}`));
+      } catch (err: unknown) {
+        renderer.renderError(err);
+      }
+    });
+
+  configCmd
+    .command('reset')
+    .description('Reset configuration to defaults')
+    .action(async () => {
+      try {
+        await configManager.saveConfig(DEFAULT_CONFIG);
+        renderer.renderSuccess('Configuration reset to defaults.');
         console.log(pc.dim(`Saved to ${configManager.getConfigPath()}`));
       } catch (err: unknown) {
         renderer.renderError(err);

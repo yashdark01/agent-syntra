@@ -1,200 +1,127 @@
 # Syntra Provider Architecture Guide
 
-This document describes how LLM providers are architected, integrated, and extended in Syntra.
+This guide explains how `@syntra/providers` connects Syntra's vendor-neutral core to **6 LLM providers** (`OpenAI`, `Anthropic`, `Gemini`, `Groq`, `Ollama`, and `MockLLMProvider`) with unified streaming, tool calling, retries, and error mapping.
 
 ---
 
-## 1. The Provider Contract
+## 1. Supported Providers Overview
 
-Every provider adapter implements the `LLMProvider` interface defined in `@syntra/core`:
+| Adapter Class | `id` | Transport / SDK | Auth Source | Tool Calling |
+| :--- | :--- | :--- | :--- | :--- |
+| `OpenAIProvider` | `openai` | Official `openai` SDK | `OPENAI_API_KEY` or store | Yes (`toOpenAIFunction`) |
+| `AnthropicProvider` | `anthropic` | `@anthropic-ai/sdk` | `ANTHROPIC_API_KEY` or store | Yes (`toAnthropicTool`) |
+| `GeminiProvider` | `gemini` | `@google/genai` | `GEMINI_API_KEY` or store | Yes (`toGeminiFunctionDeclaration`) |
+| `GroqProvider` | `groq` | `openai` SDK (`api.groq.com/openai/v1`) | `GROQ_API_KEY` or store | Yes (`toOpenAIFunction`) |
+| `OllamaProvider` | `ollama` | `openai` SDK (`OLLAMA_BASE_URL` / `OLLAMA_HOST` + `/v1`) | None (local daemon) | Yes (model-dependent, e.g. `qwen3:4b`) |
+| `MockLLMProvider` | `mock` | In-memory deterministic generator | None (offline test) | Yes (`fixedToolCalls` / `responseHandler`) |
 
-```typescript
-export interface LLMProvider {
-  /** Unique lowercase identifier (e.g., 'openai', 'anthropic', 'gemini', 'ollama') */
-  readonly id: string;
+---
 
-  /** Human-friendly name displayed in terminal banners and menus */
-  readonly displayName: string;
+## 2. Adapter Layer Architecture
 
-  /** Synchronous / non-streaming completion */
-  generate(request: LLMRequest): Promise<LLMResponse>;
+```mermaid
+flowchart TD
+    Core["@syntra/core\nLLMProvider Contract + Tool Schema Converters"] --> Reg["ProviderRegistry\n(case-insensitive lookup)"]
 
-  /** Real-time event streaming generator */
-  stream(request: LLMRequest): AsyncIterable<LLMStreamEvent>;
+    Reg --> OAI["OpenAIProvider"]
+    Reg --> GRQ["GroqProvider"]
+    Reg --> OLL["OllamaProvider"]
+    Reg --> ANT["AnthropicProvider"]
+    Reg --> GEM["GeminiProvider"]
+    Reg --> MCK["MockLLMProvider"]
 
-  /** Lightweight call to verify credentials */
-  validateCredentials(): Promise<boolean>;
+    OAI --> Compat["openai-compatible.ts\ntoOpenAIMessages / toOpenAITools / OpenAIToolCallAccumulator"]
+    GRQ --> Compat
+    OLL --> Compat
 
-  /** Returns metadata and capability flags for models supported by this provider */
-  listModels(): Promise<ModelInfo[]>;
-}
+    OAI & GRQ & OLL & ANT & GEM --> Retry["executeWithProviderRetry\n(withRetry from @syntra/shared)"]
+    ANT --> AntSDK["@anthropic-ai/sdk"]
+    GEM --> GemSDK["@google/genai + gemini-models.ts"]
+    Compat --> OpenAISDK["openai SDK"]
 ```
 
 ---
 
-## 2. Model Capabilities System
+## 3. Request & Tool Translation Across Vendors
 
-Syntra centralizes model capabilities into `ModelInfo`:
+Different AI APIs represent messages, tools, and tool results differently. Here is how Syntra translates one canonical `LLMMessage[]` + `ToolDefinition[]` across the three SDK families:
 
-```typescript
-export interface ModelInfo {
-  id: string;
-  provider: string;
-  displayName?: string;
-  contextWindow?: number;
-  capabilities?: {
-    streaming?: boolean;
-    tools?: boolean;
-    reasoning?: boolean;
-    vision?: boolean;
-    structuredOutput?: boolean;
-  };
-}
+### Canonical Syntra Messages (`@syntra/core`)
+```json
+[
+  { "role": "system", "content": "Be concise." },
+  { "role": "user", "content": "Check README.md" },
+  {
+    "role": "assistant",
+    "content": "",
+    "toolCalls": [{ "id": "call_1", "name": "read_file", "arguments": { "path": "README.md" } }]
+  },
+  {
+    "role": "tool",
+    "name": "read_file",
+    "toolCallId": "call_1",
+    "content": "# Syntra"
+  }
+]
 ```
 
-This guarantees that future autonomous features (tool execution, vision inspection, reasoning deliberation) can dynamically select optimal models without hardcoding vendor logic.
+### How Each Family Translates It
+
+| Syntra Concept | OpenAI / Groq / Ollama (`openai-compatible.ts`) | Anthropic (`AnthropicProvider`) | Gemini (`GeminiProvider`) |
+| :--- | :--- | :--- | :--- |
+| System message | `{ role: "system", content }` | Top-level `system` string (joined by `\n\n`) | `config.systemInstruction` string |
+| Tool definitions | `tools: [{ type: "function", function: { name, description, parameters } }]` | `tools: [{ name, description, input_schema }]` | `config.tools: [{ functionDeclarations: [{ name, description, parametersJsonSchema }] }]` |
+| Assistant tool request | `{ role: "assistant", content: null, tool_calls: [...] }` | `{ role: "assistant", content: [{ type: "tool_use", id, name, input }] }` | `{ role: "model", parts: [{ functionCall: { id, name, args } }] }` |
+| Tool execution result | `{ role: "tool", tool_call_id, content }` | `{ role: "user", content: [{ type: "tool_result", tool_use_id, content }] }` | `{ role: "user", parts: [{ functionResponse: { id, name, response: { output } } }] }` |
+
+Notice a key subtle detail handled automatically by `AnthropicProvider` and `GeminiProvider`: if the model invokes multiple tools in parallel in one turn, consecutive `role: 'tool'` messages are **merged into a single `user` message** containing multiple `tool_result` or `functionResponse` blocks so strict turn-alternation APIs never reject parallel tool calls!
 
 ---
 
-## 3. How to Add a New Provider (e.g. Ollama or Groq)
+## 4. Retry & Pre-Stream Error Handling Flow
 
-Adding a new provider does **not** require modifying `@syntra/core` or `@syntra/cli`. Follow these 4 steps:
+```mermaid
+sequenceDiagram
+    participant Caller as AgentRuntime
+    participant Adapter as Provider Adapter
+    participant Retry as executeWithProviderRetry
+    participant Vendor as Vendor API
 
-### Step 1: Create the Adapter Class
+    Caller->>Adapter: stream(request)
+    Adapter-->>Caller: { type: "response.started" }
+    Adapter->>Retry: connect stream / create completion
 
-Create `packages/providers/src/ollama/ollama-provider.ts`:
+    Retry->>Vendor: Attempt 1
+    Vendor-->>Retry: HTTP 429 Rate Limit
+    Retry->>Adapter: mapError(err).isRetryable === true
+    Note over Retry: Sleep exponential backoff + jitter
+    Retry->>Vendor: Attempt 2
+    Vendor-->>Retry: 200 OK (SSE Stream)
+    Retry-->>Adapter: streamResponse
 
-```typescript
-import {
-  LLMProvider,
-  LLMRequest,
-  LLMResponse,
-  LLMStreamEvent,
-  ModelInfo,
-  CancellationError,
-} from '@syntra/core';
-
-export class OllamaProvider implements LLMProvider {
-  public readonly id = 'ollama';
-  public readonly displayName = 'Ollama (Local)';
-  private baseURL: string;
-
-  constructor(baseURL = 'http://localhost:11434') {
-    this.baseURL = baseURL;
-  }
-
-  public async generate(request: LLMRequest): Promise<LLMResponse> {
-    const res = await fetch(`${this.baseURL}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: request.model,
-        messages: request.messages,
-        stream: false,
-      }),
-      signal: request.signal,
-    });
-    const data = await res.json();
-    return {
-      content: data.message.content,
-      model: request.model,
-      provider: this.id,
-    };
-  }
-
-  public async *stream(request: LLMRequest): AsyncIterable<LLMStreamEvent> {
-    yield { type: 'response.started' };
-
-    const res = await fetch(`${this.baseURL}/api/chat`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: request.model,
-        messages: request.messages,
-        stream: true,
-      }),
-      signal: request.signal,
-    });
-
-    const reader = res.body?.getReader();
-    if (!reader) throw new Error('No readable stream response');
-
-    const decoder = new TextDecoder();
-    let accumulated = '';
-
-    while (true) {
-      if (request.signal?.aborted) {
-        throw new CancellationError('Stream aborted', { provider: this.id });
-      }
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      const chunk = decoder.decode(value);
-      const lines = chunk.split('\n').filter(Boolean);
-      for (const line of lines) {
-        const parsed = JSON.parse(line);
-        if (parsed.message?.content) {
-          accumulated += parsed.message.content;
-          yield { type: 'content.delta', delta: parsed.message.content };
-        }
-      }
-    }
-
-    yield {
-      type: 'response.completed',
-      response: {
-        content: accumulated,
-        model: request.model,
-        provider: this.id,
-      },
-    };
-  }
-
-  public async validateCredentials(): Promise<boolean> {
-    try {
-      const res = await fetch(`${this.baseURL}/api/tags`);
-      return res.ok;
-    } catch {
-      return false;
-    }
-  }
-
-  public async listModels(): Promise<ModelInfo[]> {
-    return [
-      {
-        id: 'llama3.3',
-        provider: this.id,
-        displayName: 'Llama 3.3 (70B)',
-        contextWindow: 128000,
-        capabilities: { streaming: true, tools: true, reasoning: true },
-      },
-    ];
-  }
-}
+    loop Stream Chunks
+        Adapter-->>Caller: content.delta / tool.call / usage
+    end
+    Adapter-->>Caller: response.completed
 ```
 
-### Step 2: Export the Adapter
+Important safety rule: `executeWithProviderRetry` wraps `generate()` and the **initial `stream()` request setup** only. Once tokens begin streaming to the user's terminal, Syntra never silently restarts mid-sentence.
 
-Export the class from `packages/providers/src/index.ts`:
+---
 
-```typescript
-export * from './ollama/ollama-provider.js';
-```
+## 5. Gemini Model Aliasing & Ollama Normalization
 
-### Step 3: Register in the CLI Entrypoint
+- **Gemini Aliasing (`packages/providers/src/gemini/gemini-models.ts`)**: Retired IDs (such as `gemini-2.0-flash` or `gemini-1.5-pro`) and `models/...` prefixes are automatically resolved to current replacements (`GEMINI_DEFAULT_MODEL = 'gemini-3.8-flash'`, `'gemini-2.5-pro'`). `ChatSession` also persists migrated defaults back to `config.json`.
+- **Ollama URL Resolution (`packages/providers/src/ollama/ollama-provider.ts`)**: Reads `options.baseURL ?? process.env.OLLAMA_BASE_URL ?? process.env.OLLAMA_HOST ?? 'http://127.0.0.1:11434'`, prepends `http://` if omitted, appends `/v1` for the OpenAI-compatible chat endpoint, uses `/api/tags` with a `3000 ms` `AbortSignal.timeout` for health & dynamic model discovery, and passes `stream_options: { include_usage: true }`.
 
-In `apps/cli/src/index.ts`, register the adapter with the centralized registry:
+---
 
-```typescript
-providerRegistry.register(new OllamaProvider());
-```
+## 6. Adding a New Provider Adapter
 
-### Step 4: Verify with Contract Tests
+Adding a new provider never requires touching `@syntra/core` or `ChatSession`:
 
-Add a contract test in `tests/contract.test.ts`:
-
-```typescript
-describeProviderContract('OllamaProvider', () => new OllamaProvider());
-```
-
-Your new provider is now immediately available in `syntra`, `/provider`, `syntra models`, and all interactive commands.
+1. Create `packages/providers/src/<vendor>/<vendor>-provider.ts` implementing `LLMProvider` (`id`, `displayName`, `generate`, `stream`, `validateCredentials`, `listModels`).
+2. Reuse `executeWithProviderRetry` (`packages/providers/src/retry-helper.ts`) and — if OpenAI-compatible — reuse `openai-compatible.ts` (`toOpenAIMessages`, `toOpenAITools`, `extractOpenAIToolCalls`, `OpenAIToolCallAccumulator`).
+3. Export the class from `packages/providers/src/index.ts`.
+4. Register it in `apps/cli/src/index.ts`, `commands/chat.ts`, `commands/init.ts`, and `onboarding/onboarding-wizard.ts`.
+5. Run `describeProviderContract` in `tests/contract.test.ts` plus adapter unit tests in `tests/providers-adapters.test.ts`.

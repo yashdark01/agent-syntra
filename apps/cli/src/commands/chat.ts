@@ -1,4 +1,9 @@
 import { Command } from 'commander';
+import {
+  PermissionEngine,
+  ToolRegistry,
+  createBuiltinTools,
+} from '@syntra/core';
 import { ConfigManager, CompositeCredentialStore } from '@syntra/config';
 import {
   ProviderRegistry,
@@ -9,6 +14,7 @@ import {
   GroqProvider,
 } from '@syntra/providers';
 import { TerminalInput } from '../ui/terminal-input.js';
+import { TerminalPermissionPrompt } from '../ui/permission-authorizer.js';
 import { TerminalRenderer } from '../ui/terminal-renderer.js';
 import { ChatSession } from '../chat/chat-session.js';
 import { OnboardingWizard } from '../onboarding/onboarding-wizard.js';
@@ -82,6 +88,15 @@ export async function runChatSession(
     config = await wizard.run();
   }
 
+  const toolRegistry = new ToolRegistry();
+  for (const tool of createBuiltinTools()) {
+    toolRegistry.register(tool);
+  }
+  const permissionAuthorizer = new PermissionEngine({
+    autoAllowRead: true,
+    prompt: new TerminalPermissionPrompt(input),
+  });
+
   const session = new ChatSession({
     config,
     configManager,
@@ -89,6 +104,8 @@ export async function runChatSession(
     renderer,
     input,
     workspaceDir: process.cwd(),
+    toolRegistry,
+    permissionAuthorizer,
   });
 
   // Ctrl+C cancels an in-flight generation. The chat prompt handles exit itself.
@@ -129,7 +146,6 @@ export function registerChatCommand(
           input,
           options
         );
-        process.exit(0);
       } catch (err: unknown) {
         renderer.renderError(err);
         process.exit(1);

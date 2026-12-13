@@ -10,6 +10,20 @@ export const AppConfigSchema = z.object({
 
 export type AppConfig = z.infer<typeof AppConfigSchema>;
 
+export const APP_CONFIG_KEYS = [
+  'defaultProvider',
+  'defaultModel',
+  'streaming',
+  'temperature',
+  'maxOutputTokens',
+] as const;
+
+export type AppConfigKey = (typeof APP_CONFIG_KEYS)[number];
+
+export function isAppConfigKey(key: string): key is AppConfigKey {
+  return (APP_CONFIG_KEYS as readonly string[]).includes(key);
+}
+
 export const PartialAppConfigSchema = AppConfigSchema.partial();
 export type PartialAppConfig = z.infer<typeof PartialAppConfigSchema>;
 

@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, type Content, type FunctionCall, type Part } from '@google/genai';
 import {
   LLMProvider,
   LLMRequest,
@@ -12,6 +12,8 @@ import {
   InvalidRequestError,
   CancellationError,
   LLMError,
+  ToolCall,
+  toGeminiFunctionDeclaration,
 } from '@syntra/core';
 import { CredentialStore } from '@syntra/config';
 import { flattenNestedErrorMessage } from '@syntra/shared';
@@ -20,12 +22,14 @@ import {
   listGeminiCatalog,
   resolveGeminiModelId,
 } from './gemini-models.js';
+import { ProviderRetryConfig, executeWithProviderRetry } from '../retry-helper.js';
 
 export { GEMINI_DEFAULT_MODEL, resolveGeminiModelId, GEMINI_MODEL_ALIASES } from './gemini-models.js';
 
 export interface GeminiProviderOptions {
   apiKey?: string;
   credentialStore?: CredentialStore;
+  retry?: ProviderRetryConfig;
 }
 
 export class GeminiProvider implements LLMProvider {
@@ -34,10 +38,12 @@ export class GeminiProvider implements LLMProvider {
 
   private explicitApiKey?: string;
   private credentialStore?: CredentialStore;
+  private retry?: ProviderRetryConfig;
 
   constructor(options: GeminiProviderOptions = {}) {
     this.explicitApiKey = options.apiKey;
     this.credentialStore = options.credentialStore;
+    this.retry = options.retry;
   }
 
   private async getApiKey(): Promise<string> {
@@ -127,20 +133,54 @@ export class GeminiProvider implements LLMProvider {
 
   private formatContents(request: LLMRequest): {
     systemInstruction?: string;
-    contents: Array<{ role: string; parts: Array<{ text: string }> }>;
+    contents: Content[];
   } {
     const systemParts: string[] = [];
-    const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [];
+    const contents: Content[] = [];
+
+    const pushParts = (role: 'user' | 'model', parts: Part[]) => {
+      const last = contents[contents.length - 1];
+      if (last && last.role === role && last.parts) {
+        last.parts.push(...parts);
+      } else {
+        contents.push({ role, parts });
+      }
+    };
 
     for (const msg of request.messages) {
       if (msg.role === 'system') {
         systemParts.push(msg.content);
+      } else if (msg.role === 'tool') {
+        pushParts('user', [
+          {
+            functionResponse: {
+              id: msg.toolCallId,
+              name: msg.name ?? 'tool',
+              response: { output: msg.content },
+            },
+          },
+        ]);
+      } else if (msg.role === 'assistant') {
+        const parts: Part[] = [];
+        if (msg.content) {
+          parts.push({ text: msg.content });
+        }
+        if (msg.toolCalls) {
+          for (const tc of msg.toolCalls) {
+            parts.push({
+              functionCall: {
+                id: tc.id,
+                name: tc.name,
+                args: tc.arguments,
+              },
+            });
+          }
+        }
+        if (parts.length > 0) {
+          pushParts('model', parts);
+        }
       } else {
-        const role = msg.role === 'assistant' ? 'model' : 'user';
-        contents.push({
-          role,
-          parts: [{ text: msg.content }],
-        });
+        pushParts('user', [{ text: msg.content }]);
       }
     }
 
@@ -150,24 +190,58 @@ export class GeminiProvider implements LLMProvider {
     };
   }
 
+  private mapFunctionCalls(
+    functionCalls: FunctionCall[] | undefined,
+    nextId: () => string
+  ): ToolCall[] {
+    if (!functionCalls || functionCalls.length === 0) {
+      return [];
+    }
+    return functionCalls.map((fc) => ({
+      id: fc.id || nextId(),
+      name: fc.name ?? 'unknown_tool',
+      arguments:
+        fc.args && typeof fc.args === 'object' && !Array.isArray(fc.args)
+          ? (fc.args as Record<string, unknown>)
+          : {},
+    }));
+  }
+
   public async generate(request: LLMRequest): Promise<LLMResponse> {
     try {
       const client = await this.getClient();
       const { systemInstruction, contents } = this.formatContents(request);
       const model = resolveGeminiModelId(request.model);
+      const tools = request.tools?.length
+        ? [{ functionDeclarations: request.tools.map(toGeminiFunctionDeclaration) }]
+        : undefined;
 
-      const response = await client.models.generateContent({
-        model,
-        contents,
-        config: {
-          systemInstruction,
-          temperature: request.temperature,
-          maxOutputTokens: request.maxOutputTokens,
-          abortSignal: request.signal,
-        },
-      });
+      const response = await executeWithProviderRetry(
+        () =>
+          client.models.generateContent({
+            model,
+            contents,
+            config: {
+              systemInstruction,
+              temperature: request.temperature,
+              maxOutputTokens: request.maxOutputTokens,
+              abortSignal: request.signal,
+              ...(tools ? { tools } : {}),
+            },
+          }),
+        {
+          signal: request.signal,
+          mapError: (err) => this.mapError(err),
+          retry: this.retry,
+        }
+      );
 
       const text = response.text ?? '';
+      let callSeq = 0;
+      const toolCalls = this.mapFunctionCalls(
+        response.functionCalls,
+        () => `gemini_call_${++callSeq}`
+      );
       const usage = response.usageMetadata
         ? {
             inputTokens: response.usageMetadata.promptTokenCount,
@@ -181,6 +255,7 @@ export class GeminiProvider implements LLMProvider {
         model,
         provider: this.id,
         usage,
+        ...(toolCalls.length > 0 ? { toolCalls } : {}),
       };
     } catch (err: unknown) {
       throw this.mapError(err);
@@ -201,19 +276,39 @@ export class GeminiProvider implements LLMProvider {
 
     const { systemInstruction, contents } = this.formatContents(request);
     const model = resolveGeminiModelId(request.model);
+    const tools = request.tools?.length
+      ? [{ functionDeclarations: request.tools.map(toGeminiFunctionDeclaration) }]
+      : undefined;
 
-    let streamResponse: AsyncGenerator<{ text?: string; usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number } }>;
+    let streamResponse: AsyncGenerator<{
+      text?: string;
+      functionCalls?: FunctionCall[];
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+        totalTokenCount?: number;
+      };
+    }>;
     try {
-      streamResponse = await client.models.generateContentStream({
-        model,
-        contents,
-        config: {
-          systemInstruction,
-          temperature: request.temperature,
-          maxOutputTokens: request.maxOutputTokens,
-          abortSignal: request.signal,
-        },
-      });
+      streamResponse = await executeWithProviderRetry(
+        () =>
+          client.models.generateContentStream({
+            model,
+            contents,
+            config: {
+              systemInstruction,
+              temperature: request.temperature,
+              maxOutputTokens: request.maxOutputTokens,
+              abortSignal: request.signal,
+              ...(tools ? { tools } : {}),
+            },
+          }),
+        {
+          signal: request.signal,
+          mapError: (err) => this.mapError(err),
+          retry: this.retry,
+        }
+      );
     } catch (err: unknown) {
       const error = this.mapError(err);
       yield { type: 'response.error', error };
@@ -221,7 +316,11 @@ export class GeminiProvider implements LLMProvider {
     }
 
     let accumulatedContent = '';
-    let lastUsage: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number } | undefined;
+    let lastUsage:
+      | { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number }
+      | undefined;
+    let callSeq = 0;
+    const toolCalls: ToolCall[] = [];
 
     try {
       for await (const chunk of streamResponse) {
@@ -236,6 +335,15 @@ export class GeminiProvider implements LLMProvider {
             type: 'content.delta',
             delta,
           };
+        }
+
+        const chunkCalls = this.mapFunctionCalls(
+          chunk.functionCalls,
+          () => `gemini_call_${++callSeq}`
+        );
+        for (const call of chunkCalls) {
+          toolCalls.push(call);
+          yield { type: 'tool.call', call };
         }
 
         if (chunk.usageMetadata) {
@@ -265,6 +373,7 @@ export class GeminiProvider implements LLMProvider {
           model,
           provider: this.id,
           usage,
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
         },
       };
     } catch (err: unknown) {

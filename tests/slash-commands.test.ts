@@ -63,6 +63,11 @@ describe('SlashCommandHandler', () => {
     registry.register(mock);
 
     const configManager = new ConfigManager();
+    vi.spyOn(configManager, 'updateConfig').mockResolvedValue({
+      defaultProvider: 'mock',
+      defaultModel: 'mock-reasoner',
+      streaming: true,
+    });
     const renderer = new TerminalRenderer();
     const input = new TerminalInput();
 
@@ -109,4 +114,75 @@ describe('SlashCommandHandler', () => {
     expect(result.handled).toBe(false);
     expect(result.shouldExit).toBe(false);
   });
+
+  it('renders /status with the provider display name', async () => {
+    const registry = new ProviderRegistry();
+    registry.register(new MockLLMProvider({ id: 'mock', displayName: 'Mock Provider' }));
+
+    const configManager = new ConfigManager();
+    const renderer = new TerminalRenderer();
+    const input = new TerminalInput();
+    const status = vi.spyOn(renderer, 'renderStatus');
+
+    const handler = new SlashCommandHandler(registry, configManager, renderer, input);
+    const context: SlashContext = {
+      activeProviderId: 'mock',
+      activeModelId: 'mock-fast',
+      workspaceDir: '/test',
+      messages: [],
+      totalUsage: {},
+      setActiveProvider: vi.fn(),
+      setActiveModel: vi.fn(),
+      clearMessages: vi.fn(),
+    };
+
+    await handler.handle('/status', context);
+    expect(status).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: 'Mock Provider',
+        model: 'mock-fast',
+      })
+    );
+  });
+
+  it('keeps the current model when switching providers if the id still exists', async () => {
+    const registry = new ProviderRegistry();
+    registry.register(new MockLLMProvider({ id: 'alpha' }));
+    registry.register(new MockLLMProvider({ id: 'beta' }));
+
+    const configManager = new ConfigManager();
+    vi.spyOn(configManager, 'updateConfig').mockResolvedValue({
+      defaultProvider: 'beta',
+      defaultModel: 'mock-reasoner',
+      streaming: true,
+    });
+
+    const renderer = new TerminalRenderer();
+    const input = new TerminalInput();
+    const handler = new SlashCommandHandler(registry, configManager, renderer, input);
+
+    let providerId = 'alpha';
+    let modelId = 'mock-reasoner';
+    const context: SlashContext = {
+      activeProviderId: providerId,
+      activeModelId: modelId,
+      workspaceDir: '/test',
+      messages: [],
+      totalUsage: {},
+      setActiveProvider: (id) => {
+        providerId = id;
+        context.activeProviderId = id;
+      },
+      setActiveModel: (id) => {
+        modelId = id;
+        context.activeModelId = id;
+      },
+      clearMessages: vi.fn(),
+    };
+
+    await handler.handle('/provider beta', context);
+    expect(providerId).toBe('beta');
+    expect(modelId).toBe('mock-reasoner');
+  });
 });
+

@@ -62,14 +62,14 @@ export function formatMarkdownLine(line: string): string {
   }
 
   const ulMatch = line.match(/^(\s*)([-*+])\s+(.+)$/);
-  if (ulMatch) {
+  if (ulMatch?.[1] !== undefined && ulMatch[3] !== undefined) {
     const indent = ulMatch[1];
     const itemContent = ulMatch[3];
     return `${indent}${pc.cyan('•')} ${formatInlineMarkdown(itemContent)}`;
   }
 
   const olMatch = line.match(/^(\s*)(\d+)\.\s+(.+)$/);
-  if (olMatch) {
+  if (olMatch?.[1] !== undefined && olMatch[2] !== undefined && olMatch[3] !== undefined) {
     const indent = olMatch[1];
     const num = olMatch[2];
     const itemContent = olMatch[3];
@@ -79,26 +79,127 @@ export function formatMarkdownLine(line: string): string {
   return formatInlineMarkdown(line);
 }
 
+export interface StreamingMarkdownOptions {
+  /** Emit prose chunks immediately instead of waiting for newline boundaries. */
+  liveStreamProse?: boolean;
+  /** Redraw active code lines in-place on TTY terminals as chunks arrive. */
+  ttyCodeRedraw?: boolean;
+}
+
+function isPotentialBlockStart(buffer: string): boolean {
+  const trimmedStart = buffer.trimStart();
+  if (!trimmedStart) {
+    return true;
+  }
+  if (trimmedStart.startsWith('`')) {
+    return trimmedStart.length <= 3 || trimmedStart.startsWith('```');
+  }
+  if (/^#{1,6}$/.test(trimmedStart)) {
+    return true;
+  }
+  if (
+    trimmedStart === '>' ||
+    trimmedStart === '-' ||
+    trimmedStart === '*' ||
+    trimmedStart === '+' ||
+    trimmedStart === '--' ||
+    trimmedStart === '**' ||
+    trimmedStart === '__' ||
+    trimmedStart === '_'
+  ) {
+    return true;
+  }
+  if (/^\d+$/.test(trimmedStart)) {
+    return true;
+  }
+  return false;
+}
+
+function isPotentialClosingFence(buffer: string): boolean {
+  const trimmed = buffer.trim();
+  if (!trimmed) return true;
+  if (trimmed === '`' || trimmed === '``' || trimmed === '```') {
+    return true;
+  }
+  return false;
+}
+
 export class StreamingMarkdownFormatter {
   private buffer = '';
   private inCodeBlock = false;
   private currentLanguage = '';
   private codeLineNumber = 1;
+  private streamedLineActive = false;
+  private codeLineDrawn = false;
+  private readonly liveStreamProse: boolean;
+  private readonly ttyCodeRedraw: boolean;
 
-  constructor(private onOutput: (text: string) => void) {}
+  constructor(
+    private onOutput: (text: string) => void,
+    options: StreamingMarkdownOptions = {}
+  ) {
+    this.liveStreamProse = options.liveStreamProse ?? false;
+    this.ttyCodeRedraw = options.ttyCodeRedraw ?? false;
+  }
 
   public processDelta(delta: string): void {
+    if (!delta) return;
     this.buffer += delta;
 
     let newlineIndex: number;
     while ((newlineIndex = this.buffer.indexOf('\n')) !== -1) {
       const line = this.buffer.slice(0, newlineIndex);
       this.buffer = this.buffer.slice(newlineIndex + 1);
-      this.processLine(line);
+      this.finishLine(line);
+    }
+
+    if (this.buffer.length === 0) {
+      return;
+    }
+
+    if (this.inCodeBlock) {
+      if (this.ttyCodeRedraw && !isPotentialClosingFence(this.buffer)) {
+        const highlighted = highlightCodeLine(this.buffer, this.currentLanguage);
+        const boxLine = renderBoxLine(highlighted, this.codeLineNumber, {
+          showLineNumbers: false,
+          padding: 2,
+          borderColor: pc.dim,
+        });
+        this.onOutput(`\r\x1b[2K${boxLine}`);
+        this.codeLineDrawn = true;
+      }
+      return;
+    }
+
+    if (this.liveStreamProse) {
+      if (this.streamedLineActive) {
+        this.onOutput(this.buffer);
+        this.buffer = '';
+      } else if (!isPotentialBlockStart(this.buffer)) {
+        const trimmedStart = this.buffer.trimStart();
+        const prefixHandled =
+          /^#{1,6}\s/.test(trimmedStart) ||
+          trimmedStart.startsWith('> ') ||
+          /^[-*+]\s/.test(trimmedStart) ||
+          /^\d+\.\s/.test(trimmedStart) ||
+          /^(?:---|\*\*\*|___)\s*$/.test(trimmedStart);
+
+        if (!prefixHandled) {
+          this.onOutput(this.buffer);
+          this.buffer = '';
+          this.streamedLineActive = true;
+        }
+      }
     }
   }
 
-  private processLine(rawLine: string): void {
+  private finishLine(rawLine: string): void {
+    if (this.streamedLineActive) {
+      this.onOutput(rawLine + '\n');
+      this.streamedLineActive = false;
+      return;
+    }
+
     const trimmed = rawLine.trim();
 
     if (trimmed.startsWith('```')) {
@@ -106,12 +207,17 @@ export class StreamingMarkdownFormatter {
         this.inCodeBlock = true;
         this.currentLanguage = trimmed.slice(3).trim() || 'code';
         this.codeLineNumber = 1;
+        this.codeLineDrawn = false;
         const header = renderBoxHeader(this.currentLanguage, {
           borderColor: pc.dim,
           badgeColor: pc.cyan,
         });
         this.onOutput('\n' + header + '\n');
       } else {
+        if (this.codeLineDrawn) {
+          this.onOutput('\r\x1b[2K');
+          this.codeLineDrawn = false;
+        }
         this.inCodeBlock = false;
         const footer = renderBoxFooter({ borderColor: pc.dim });
         this.onOutput(footer + '\n\n');
@@ -127,7 +233,9 @@ export class StreamingMarkdownFormatter {
         padding: 2,
         borderColor: pc.dim,
       });
-      this.onOutput(boxLine + '\n');
+      const prefix = this.codeLineDrawn ? '\r\x1b[2K' : '';
+      this.codeLineDrawn = false;
+      this.onOutput(prefix + boxLine + '\n');
     } else {
       const formatted = formatMarkdownLine(rawLine);
       this.onOutput(formatted + '\n');
@@ -139,20 +247,28 @@ export class StreamingMarkdownFormatter {
       const remaining = this.buffer;
       this.buffer = '';
 
-      if (remaining.trim().startsWith('```')) {
+      if (this.streamedLineActive) {
+        this.onOutput(remaining);
+        this.streamedLineActive = false;
+      } else if (remaining.trim().startsWith('```')) {
         if (this.inCodeBlock) {
+          if (this.codeLineDrawn) {
+            this.onOutput('\r\x1b[2K');
+            this.codeLineDrawn = false;
+          }
           this.inCodeBlock = false;
           this.onOutput(renderBoxFooter({ borderColor: pc.dim }) + '\n\n');
         }
       } else if (this.inCodeBlock) {
         const highlighted = highlightCodeLine(remaining, this.currentLanguage);
-        this.onOutput(
-          renderBoxLine(highlighted, this.codeLineNumber++, {
-            showLineNumbers: false,
-            padding: 2,
-            borderColor: pc.dim,
-          }) + '\n'
-        );
+        const boxLine = renderBoxLine(highlighted, this.codeLineNumber++, {
+          showLineNumbers: false,
+          padding: 2,
+          borderColor: pc.dim,
+        });
+        const prefix = this.codeLineDrawn ? '\r\x1b[2K' : '';
+        this.codeLineDrawn = false;
+        this.onOutput(prefix + boxLine + '\n');
       } else {
         this.onOutput(formatMarkdownLine(remaining));
       }
@@ -160,8 +276,10 @@ export class StreamingMarkdownFormatter {
 
     if (this.inCodeBlock) {
       this.inCodeBlock = false;
+      this.codeLineDrawn = false;
       this.onOutput(renderBoxFooter({ borderColor: pc.dim }) + '\n\n');
     }
+    this.streamedLineActive = false;
   }
 
   public reset(): void {
@@ -169,6 +287,8 @@ export class StreamingMarkdownFormatter {
     this.inCodeBlock = false;
     this.currentLanguage = '';
     this.codeLineNumber = 1;
+    this.streamedLineActive = false;
+    this.codeLineDrawn = false;
   }
 }
 

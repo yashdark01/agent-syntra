@@ -1,31 +1,33 @@
-How to enable syntra globally (One-time setup)
+How to enable syntra globally (one-time setup)
 
-Choose whichever option you prefer:
+From the repository root, choose whichever option you prefer.
 
-Option 1: Add a global alias in your ~/.zshrc (Easiest & Most Reliable)
+Option 1: Add a global alias in your `~/.zshrc` (easiest)
 
-Run this single command in your terminal:
-bash
-echo 'alias syntra="/Users/yash/agent-syntra/apps/cli/dist/index.js"' >> ~/.zshrc && source ~/.zshrc
+```bash
+echo "alias syntra=\"$(pwd)/apps/cli/dist/index.js\"" >> ~/.zshrc && source ~/.zshrc
+```
 
+Option 2: Put it into `/usr/local/bin` (system standard)
 
-Option 2: Put it into /usr/local/bin (System standard)
-bash
-sudo ln -sf /Users/yash/agent-syntra/apps/cli/dist/index.js /usr/local/bin/syntra
-
+```bash
+sudo ln -sf "$(pwd)/apps/cli/dist/index.js" /usr/local/bin/syntra
+```
 
 Option 3: Configure pnpm's global bin directory
-bash
+
+```bash
 pnpm setup
 source ~/.zshrc
-cd /Users/yash/agent-syntra/apps/cli && pnpm link --global
-
+cd apps/cli && pnpm link --global
+```
 
 Test it:
 
-Open any terminal window and just run:
+Open any terminal window and run:
 
-bash
+```bash
 syntra
+```
 
-You will enter the Syntra agent session directly without pnpm!
+You will enter the Syntra session directly without `pnpm`.

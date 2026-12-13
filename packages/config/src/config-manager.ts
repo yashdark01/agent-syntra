@@ -78,19 +78,11 @@ export class ConfigManager {
 
   public async saveConfig(config: AppConfig): Promise<void> {
     const validated = AppConfigSchema.parse(config);
-    try {
-      await this.ensureDir();
-      await fs.writeFile(this.configPath, JSON.stringify(validated, null, 2), {
-        mode: 0o644,
-        encoding: 'utf8',
-      });
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'EACCES' || code === 'EPERM') {
-        return;
-      }
-      throw err;
-    }
+    await this.ensureDir();
+    await fs.writeFile(this.configPath, JSON.stringify(validated, null, 2), {
+      mode: 0o644,
+      encoding: 'utf8',
+    });
   }
 
   public async updateConfig(partial: Partial<AppConfig>): Promise<AppConfig> {

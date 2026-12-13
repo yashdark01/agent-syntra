@@ -55,15 +55,22 @@ const KEYWORDS_BY_LANG: Record<string, Set<string>> = {
   ]),
 };
 
-// Aliases
-KEYWORDS_BY_LANG.ts = KEYWORDS_BY_LANG.typescript;
-KEYWORDS_BY_LANG.js = KEYWORDS_BY_LANG.javascript;
-KEYWORDS_BY_LANG.py = KEYWORDS_BY_LANG.python;
-KEYWORDS_BY_LANG.sh = KEYWORDS_BY_LANG.bash;
-KEYWORDS_BY_LANG.zsh = KEYWORDS_BY_LANG.bash;
-KEYWORDS_BY_LANG.shell = KEYWORDS_BY_LANG.bash;
-KEYWORDS_BY_LANG.rs = KEYWORDS_BY_LANG.rust;
-KEYWORDS_BY_LANG.golang = KEYWORDS_BY_LANG.go;
+function languageKeywords(name: string): Set<string> {
+  const keywords = KEYWORDS_BY_LANG[name];
+  if (!keywords) {
+    throw new Error(`Missing keyword set for language '${name}'`);
+  }
+  return keywords;
+}
+
+KEYWORDS_BY_LANG.ts = languageKeywords('typescript');
+KEYWORDS_BY_LANG.js = languageKeywords('javascript');
+KEYWORDS_BY_LANG.py = languageKeywords('python');
+KEYWORDS_BY_LANG.sh = languageKeywords('bash');
+KEYWORDS_BY_LANG.zsh = languageKeywords('bash');
+KEYWORDS_BY_LANG.shell = languageKeywords('bash');
+KEYWORDS_BY_LANG.rs = languageKeywords('rust');
+KEYWORDS_BY_LANG.golang = languageKeywords('go');
 
 // Common literals across languages
 const LITERALS = new Set([
@@ -88,7 +95,7 @@ export function highlightCodeLine(line: string, language = ''): string {
   }
 
   const lang = (language || '').toLowerCase().trim();
-  const keywords = KEYWORDS_BY_LANG[lang] || KEYWORDS_BY_LANG.typescript;
+  const keywords = KEYWORDS_BY_LANG[lang] ?? languageKeywords('typescript');
 
   // Check full line comment first
   const trimmed = line.trimStart();

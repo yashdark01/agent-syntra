@@ -10,8 +10,12 @@ export function registerProvidersCommand(
   providerRegistry: ProviderRegistry,
   renderer: TerminalRenderer
 ): void {
-  program
+  const providersCmd = program
     .command('providers')
+    .description('Manage and inspect registered LLM providers and credentials');
+
+  providersCmd
+    .command('list', { isDefault: true })
     .description('List registered LLM providers and credential status')
     .action(async () => {
       try {
@@ -19,7 +23,8 @@ export function registerProvidersCommand(
         console.log(pc.bold(pc.cyan('Registered LLM Providers:')));
         console.log();
 
-        const providers = providerRegistry.list();
+        const debug = process.env.SYNTRA_DEBUG === '1' || process.env.SYNTRA_DEBUG === 'true';
+        const providers = providerRegistry.list().filter((p) => p.id !== 'mock' || debug);
 
         for (const provider of providers) {
           let statusBadge: string;
@@ -67,6 +72,26 @@ export function registerProvidersCommand(
             // Ignore model listing errors if offline
           }
           console.log();
+        }
+      } catch (err: unknown) {
+        renderer.renderError(err);
+      }
+    });
+
+  providersCmd
+    .command('remove <provider>')
+    .description('Remove stored local credentials for a provider')
+    .action(async (providerId: string) => {
+      try {
+        const normalized = providerId.toLowerCase();
+        await credentialStore.delete(normalized);
+        renderer.renderSuccess(`Removed stored credentials for '${normalized}'.`);
+
+        if (await credentialStore.isFromEnv(normalized)) {
+          const envVar = getEnvVarForProvider(normalized);
+          renderer.renderWarning(
+            `Environment variable ${envVar} is still set and will remain active.`
+          );
         }
       } catch (err: unknown) {
         renderer.renderError(err);

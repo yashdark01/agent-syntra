@@ -6,11 +6,13 @@ node_modules/
 dist/
 build/
 *.tsbuildinfo
+.turbo/
 
 # Environment & Secrets
 .env
 .env.*
 !.env.example
+.syntra/
 .syntra/secrets*
 .syntra/credentials*
 credentials.json
@@ -20,6 +22,9 @@ credentials.json
 # Test & Coverage
 coverage/
 *.lcov
+.vitest/
+test-results/
+playwright-report/
 
 # OS & Editor
 .DS_Store

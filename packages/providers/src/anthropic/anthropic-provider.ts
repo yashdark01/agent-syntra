@@ -12,13 +12,18 @@ import {
   InvalidRequestError,
   CancellationError,
   LLMError,
+  ToolCall,
+  toAnthropicTool,
 } from '@syntra/core';
 import { CredentialStore } from '@syntra/config';
+import { ProviderRetryConfig, executeWithProviderRetry } from '../retry-helper.js';
+import { parseToolArguments } from '../openai/openai-compatible.js';
 
 export interface AnthropicProviderOptions {
   apiKey?: string;
   credentialStore?: CredentialStore;
   baseURL?: string;
+  retry?: ProviderRetryConfig;
 }
 
 export class AnthropicProvider implements LLMProvider {
@@ -28,11 +33,13 @@ export class AnthropicProvider implements LLMProvider {
   private explicitApiKey?: string;
   private credentialStore?: CredentialStore;
   private baseURL?: string;
+  private retry?: ProviderRetryConfig;
 
   constructor(options: AnthropicProviderOptions = {}) {
     this.explicitApiKey = options.apiKey;
     this.credentialStore = options.credentialStore;
     this.baseURL = options.baseURL;
+    this.retry = options.retry;
   }
 
   private async getApiKey(): Promise<string> {
@@ -130,13 +137,46 @@ export class AnthropicProvider implements LLMProvider {
     const systemParts: string[] = [];
     const messages: Anthropic.MessageParam[] = [];
 
+    const pushMessage = (role: 'user' | 'assistant', blocks: Anthropic.ContentBlockParam[]) => {
+      const last = messages[messages.length - 1];
+      if (last && last.role === role && Array.isArray(last.content)) {
+        last.content.push(...blocks);
+      } else {
+        messages.push({ role, content: blocks });
+      }
+    };
+
     for (const msg of request.messages) {
       if (msg.role === 'system') {
         systemParts.push(msg.content);
+      } else if (msg.role === 'tool') {
+        pushMessage('user', [
+          {
+            type: 'tool_result',
+            tool_use_id: msg.toolCallId ?? '',
+            content: msg.content,
+          },
+        ]);
       } else if (msg.role === 'assistant') {
-        messages.push({ role: 'assistant', content: msg.content });
+        const blocks: Anthropic.ContentBlockParam[] = [];
+        if (msg.content) {
+          blocks.push({ type: 'text', text: msg.content });
+        }
+        if (msg.toolCalls) {
+          for (const tc of msg.toolCalls) {
+            blocks.push({
+              type: 'tool_use',
+              id: tc.id,
+              name: tc.name,
+              input: tc.arguments ?? {},
+            });
+          }
+        }
+        if (blocks.length > 0) {
+          pushMessage('assistant', blocks);
+        }
       } else {
-        messages.push({ role: 'user', content: msg.content });
+        pushMessage('user', [{ type: 'text', text: msg.content }]);
       }
     }
 
@@ -150,24 +190,46 @@ export class AnthropicProvider implements LLMProvider {
     try {
       const client = await this.getClient();
       const { system, messages } = this.prepareMessages(request);
+      const tools = request.tools?.length
+        ? (request.tools.map(toAnthropicTool) as Anthropic.Tool[])
+        : undefined;
 
-      const response = await client.messages.create(
-        {
-          model: request.model,
-          messages,
-          ...(system ? { system } : {}),
-          max_tokens: request.maxOutputTokens ?? 4096,
-          ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
-        },
+      const response = await executeWithProviderRetry(
+        () =>
+          client.messages.create(
+            {
+              model: request.model,
+              messages,
+              ...(system ? { system } : {}),
+              ...(tools ? { tools } : {}),
+              max_tokens: request.maxOutputTokens ?? 4096,
+              ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
+            },
+            {
+              signal: request.signal,
+            }
+          ),
         {
           signal: request.signal,
+          mapError: (err) => this.mapError(err),
+          retry: this.retry,
         }
       );
 
       let text = '';
+      const toolCalls: ToolCall[] = [];
       for (const block of response.content) {
         if (block.type === 'text') {
           text += block.text;
+        } else if (block.type === 'tool_use') {
+          toolCalls.push({
+            id: block.id,
+            name: block.name,
+            arguments:
+              block.input && typeof block.input === 'object' && !Array.isArray(block.input)
+                ? (block.input as Record<string, unknown>)
+                : {},
+          });
         }
       }
 
@@ -180,6 +242,7 @@ export class AnthropicProvider implements LLMProvider {
           outputTokens: response.usage.output_tokens,
           totalTokens: response.usage.input_tokens + response.usage.output_tokens,
         },
+        ...(toolCalls.length > 0 ? { toolCalls } : {}),
       };
     } catch (err: unknown) {
       throw this.mapError(err);
@@ -199,20 +262,32 @@ export class AnthropicProvider implements LLMProvider {
     }
 
     const { system, messages } = this.prepareMessages(request);
+    const tools = request.tools?.length
+      ? (request.tools.map(toAnthropicTool) as Anthropic.Tool[])
+      : undefined;
 
     let streamResponse: AsyncIterable<Anthropic.MessageStreamEvent>;
     try {
-      streamResponse = await client.messages.create(
-        {
-          model: request.model,
-          messages,
-          ...(system ? { system } : {}),
-          max_tokens: request.maxOutputTokens ?? 4096,
-          ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
-          stream: true,
-        },
+      streamResponse = await executeWithProviderRetry(
+        () =>
+          client.messages.create(
+            {
+              model: request.model,
+              messages,
+              ...(system ? { system } : {}),
+              ...(tools ? { tools } : {}),
+              max_tokens: request.maxOutputTokens ?? 4096,
+              ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
+              stream: true,
+            },
+            {
+              signal: request.signal,
+            }
+          ),
         {
           signal: request.signal,
+          mapError: (err) => this.mapError(err),
+          retry: this.retry,
         }
       );
     } catch (err: unknown) {
@@ -224,6 +299,8 @@ export class AnthropicProvider implements LLMProvider {
     let accumulatedContent = '';
     let inputTokens = 0;
     let outputTokens = 0;
+    const pendingBlocks = new Map<number, { id: string; name: string; jsonText: string }>();
+    const toolCalls: ToolCall[] = [];
 
     try {
       for await (const event of streamResponse) {
@@ -233,6 +310,15 @@ export class AnthropicProvider implements LLMProvider {
 
         if (event.type === 'message_start' && event.message?.usage) {
           inputTokens = event.message.usage.input_tokens ?? 0;
+        } else if (
+          event.type === 'content_block_start' &&
+          event.content_block?.type === 'tool_use'
+        ) {
+          pendingBlocks.set(event.index, {
+            id: event.content_block.id,
+            name: event.content_block.name,
+            jsonText: '',
+          });
         } else if (event.type === 'content_block_delta') {
           if (event.delta.type === 'text_delta') {
             const delta = event.delta.text;
@@ -241,6 +327,23 @@ export class AnthropicProvider implements LLMProvider {
               type: 'content.delta',
               delta,
             };
+          } else if (event.delta.type === 'input_json_delta') {
+            const pending = pendingBlocks.get(event.index);
+            if (pending) {
+              pending.jsonText += event.delta.partial_json;
+            }
+          }
+        } else if (event.type === 'content_block_stop') {
+          const pending = pendingBlocks.get(event.index);
+          if (pending) {
+            pendingBlocks.delete(event.index);
+            const call: ToolCall = {
+              id: pending.id,
+              name: pending.name,
+              arguments: parseToolArguments(pending.jsonText),
+            };
+            toolCalls.push(call);
+            yield { type: 'tool.call', call };
           }
         } else if (event.type === 'message_delta') {
           if (event.usage) {
@@ -269,6 +372,7 @@ export class AnthropicProvider implements LLMProvider {
           model: request.model,
           provider: this.id,
           usage,
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
         },
       };
     } catch (err: unknown) {
@@ -281,12 +385,7 @@ export class AnthropicProvider implements LLMProvider {
   public async validateCredentials(): Promise<boolean> {
     try {
       const client = await this.getClient();
-      // Test sending a 1 token message to validate
-      await client.messages.create({
-        model: 'claude-3-5-haiku-20241022',
-        messages: [{ role: 'user', content: 'hi' }],
-        max_tokens: 1,
-      });
+      await client.models.list({ limit: 1 });
       return true;
     } catch {
       return false;

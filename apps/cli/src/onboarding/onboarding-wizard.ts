@@ -21,9 +21,9 @@ export interface OnboardingOptions {
 }
 
 const PROVIDER_CHOICES = [
-  { label: 'Ollama (Local)', value: 'ollama', description: 'Local LLMs (qwen2.5, llama3.3, mistral)' },
-  { label: 'Groq', value: 'groq', description: 'Ultra-fast Llama 3.3, DeepSeek R1' },
-  { label: 'Gemini', value: 'gemini', description: 'Gemini 2.5 Flash, Gemini 2.5 Pro' },
+  { label: 'Ollama (Local)', value: 'ollama', description: 'Local LLMs (qwen3, qwen2.5, gemma)' },
+  { label: 'Groq', value: 'groq', description: 'Ultra-fast Llama 3.3 70B, Mixtral 8x7B' },
+  { label: 'Gemini', value: 'gemini', description: 'Gemini 3.8 Flash, Gemini 2.5 Flash/Pro' },
   { label: 'OpenAI', value: 'openai', description: 'GPT-4o, o1, o3-mini' },
   { label: 'Anthropic', value: 'anthropic', description: 'Claude 3.7 Sonnet, Claude 3.5' },
 ];
@@ -57,7 +57,7 @@ export class OnboardingWizard {
       selectedProviderIds = await this.input.checkbox(
         'Which providers do you want to configure?',
         PROVIDER_CHOICES,
-        prechecked.some(Boolean) ? prechecked : [true, false, false, false, false]
+        prechecked.some(Boolean) ? prechecked : [false, false, false, true, false]
       );
     } catch (err) {
       if (err instanceof InputCancelledError) {
@@ -159,7 +159,7 @@ export class OnboardingWizard {
     }
 
     let apiKey = await this.credentialStore.get(providerId);
-    let keyFromEnv = false;
+    let usingExistingKey = false;
 
     if (apiKey) {
       this.renderer.renderInfo(`Detected existing credential for ${providerId}.`);
@@ -175,7 +175,7 @@ export class OnboardingWizard {
       if (useExisting === 'new') {
         apiKey = null;
       } else {
-        keyFromEnv = true;
+        usingExistingKey = true;
       }
     }
 
@@ -194,7 +194,7 @@ export class OnboardingWizard {
       }
     }
 
-    if (!keyFromEnv) {
+    if (!usingExistingKey) {
       await this.credentialStore.set(providerId, apiKey);
     }
 
@@ -214,7 +214,7 @@ export class OnboardingWizard {
       this.renderer.renderWarning('Could not verify this API key against the provider.');
       const proceed = await this.input.confirm('Save this key anyway?', true);
       if (!proceed) {
-        if (!keyFromEnv) {
+        if (!usingExistingKey) {
           await this.credentialStore.delete(providerId);
         }
         throw new Error('Onboarding aborted by user.');

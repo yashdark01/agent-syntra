@@ -1,6 +1,7 @@
 import { LLMResponse } from '../types/request.js';
 import { TokenUsage } from '../types/usage.js';
 import { LLMError } from '../errors/domain-errors.js';
+import { ToolCall, ToolResult } from '../types/tool.js';
 
 export type LLMStreamEvent =
   | {
@@ -13,6 +14,20 @@ export type LLMStreamEvent =
   | {
       type: 'usage';
       usage: TokenUsage;
+    }
+  | {
+      type: 'tool.call';
+      call: ToolCall;
+    }
+  | {
+      type: 'tool.started';
+      callId: string;
+      name: string;
+    }
+  | {
+      type: 'tool.completed';
+      callId: string;
+      result: ToolResult;
     }
   | {
       type: 'response.completed';

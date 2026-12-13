@@ -206,9 +206,6 @@ export class TerminalInput {
     if (!isTTY()) {
       try {
         const text = await this.ask(pc.cyan('❯ '));
-        if (text === '/exit' || text === '/quit') {
-          return { text, exit: false };
-        }
         return { text, exit: false };
       } catch {
         return { text: '', exit: true };
@@ -224,6 +221,10 @@ export class TerminalInput {
       this.rl.close();
       this.rl = null;
     }
+    if (process.stdin.isTTY && process.stdin.isRaw) {
+      process.stdin.setRawMode(false);
+    }
+    process.stdin.pause();
     write(SHOW_CURSOR);
   }
 
@@ -258,9 +259,9 @@ export class TerminalInput {
     }
   }
 
-  private renderRadio(
+  private renderRadio<T>(
     title: string,
-    options: SelectOption[],
+    options: SelectOption<T>[],
     cursor: number,
     hint: string
   ): number {
@@ -279,9 +280,9 @@ export class TerminalInput {
     return lines.length;
   }
 
-  private renderCheckbox(
+  private renderCheckbox<T>(
     title: string,
-    options: SelectOption[],
+    options: SelectOption<T>[],
     cursor: number,
     checked: boolean[],
     hint: string
@@ -437,11 +438,65 @@ export class TerminalInput {
   private runChatEditor(hint?: string, completions: string[] = []): Promise<ChatAskResult> {
     return new Promise((resolve) => {
       let value = '';
+      let cursorPos = 0;
       let historyIndex = this.chatHistory.length;
+      let tabMatches: string[] = [];
+      let tabIndex = -1;
       const prompt = pc.cyan('❯ ');
+      const continuationPrefix = '  ';
+      const prefixWidth = 2;
+
+      const countLineRows = (visibleLen: number, cols: number): number =>
+        visibleLen <= 0 ? 1 : Math.floor((visibleLen - 1) / cols) + 1;
+
+      const getLayout = (text: string, cur: number) => {
+        const cols = Math.max(20, process.stdout.columns || 80);
+        const lines = text.split('\n');
+        let totalRows = 0;
+        for (const line of lines) {
+          totalRows += countLineRows(prefixWidth + line.length, cols);
+        }
+
+        const beforeCursor = text.slice(0, cur);
+        const curLines = beforeCursor.split('\n');
+        let cursorRow = 0;
+        for (let i = 0; i < curLines.length - 1; i += 1) {
+          cursorRow += countLineRows(prefixWidth + curLines[i]!.length, cols);
+        }
+        const currentLineLen = prefixWidth + curLines[curLines.length - 1]!.length;
+        cursorRow += Math.floor(currentLineLen / cols);
+        const cursorCol = currentLineLen % cols;
+
+        return { totalRows, cursorRow, cursorCol, lines, cols };
+      };
+
+      let prevTotalRows = 1;
+      let prevCursorRow = 0;
 
       const paint = () => {
-        write(`\r\x1b[2K${prompt}${value}`);
+        if (prevCursorRow < prevTotalRows - 1) {
+          write(`\x1b[${prevTotalRows - 1 - prevCursorRow}B`);
+        }
+        eraseLines(prevTotalRows);
+
+        const layout = getLayout(value, cursorPos);
+        const rendered = layout.lines
+          .map((line, idx) => (idx === 0 ? `${prompt}${line}` : `${continuationPrefix}${line}`))
+          .join('\n');
+        write(rendered);
+
+        const endRow = Math.max(0, layout.totalRows - 1);
+        const rowDiff = endRow - layout.cursorRow;
+        if (rowDiff > 0) {
+          write(`\x1b[${rowDiff}A`);
+        }
+        write('\r');
+        if (layout.cursorCol > 0) {
+          write(`\x1b[${layout.cursorCol}C`);
+        }
+
+        prevTotalRows = layout.totalRows;
+        prevCursorRow = layout.cursorRow;
       };
 
       if (hint) {
@@ -462,6 +517,9 @@ export class TerminalInput {
       };
 
       const submit = (text: string, exit = false) => {
+        if (prevCursorRow < prevTotalRows - 1) {
+          write(`\x1b[${prevTotalRows - 1 - prevCursorRow}B`);
+        }
         cleanup();
         write('\n');
         const trimmed = text.trim();
@@ -471,10 +529,20 @@ export class TerminalInput {
         resolve({ text: trimmed, exit });
       };
 
+      const resetTab = () => {
+        tabMatches = [];
+        tabIndex = -1;
+      };
+
       const onKeypress = (chunk: string, key?: readline.Key) => {
+        if (key?.name !== 'tab') {
+          resetTab();
+        }
+
         if (key?.ctrl && key.name === 'c') {
           if (value.length > 0) {
             value = '';
+            cursorPos = 0;
             paint();
             return;
           }
@@ -485,6 +553,8 @@ export class TerminalInput {
           }
           this.lastCtrlC = now;
           write(`\n${pc.dim('Press Ctrl+C again to exit.')}\n`);
+          prevTotalRows = 1;
+          prevCursorRow = 0;
           write(prompt);
           return;
         }
@@ -496,13 +566,64 @@ export class TerminalInput {
           return;
         }
 
-        if (key?.name === 'return') {
+        if (key?.ctrl && key.name === 'a') {
+          cursorPos = 0;
+          paint();
+          return;
+        }
+
+        if (key?.ctrl && key.name === 'e') {
+          cursorPos = value.length;
+          paint();
+          return;
+        }
+
+        if (key?.name === 'return' || (chunk === '\r' && !key?.shift)) {
           submit(value);
           return;
         }
 
         if (key?.name === 'backspace' || chunk === '\x7f' || chunk === '\u0008') {
-          value = value.slice(0, -1);
+          if (cursorPos > 0) {
+            value = value.slice(0, cursorPos - 1) + value.slice(cursorPos);
+            cursorPos -= 1;
+            paint();
+          }
+          return;
+        }
+
+        if (key?.name === 'delete') {
+          if (cursorPos < value.length) {
+            value = value.slice(0, cursorPos) + value.slice(cursorPos + 1);
+            paint();
+          }
+          return;
+        }
+
+        if (key?.name === 'left') {
+          if (cursorPos > 0) {
+            cursorPos -= 1;
+            paint();
+          }
+          return;
+        }
+
+        if (key?.name === 'right') {
+          if (cursorPos < value.length) {
+            cursorPos += 1;
+            paint();
+          }
+          return;
+        }
+
+        if (key?.name === 'home') {
+          cursorPos = 0;
+          paint();
+          return;
+        }
+
+        if (key?.name === 'end') {
+          cursorPos = value.length;
           paint();
           return;
         }
@@ -511,6 +632,7 @@ export class TerminalInput {
           if (this.chatHistory.length === 0) return;
           historyIndex = Math.max(0, historyIndex - 1);
           value = this.chatHistory[historyIndex] ?? '';
+          cursorPos = value.length;
           paint();
           return;
         }
@@ -518,23 +640,24 @@ export class TerminalInput {
         if (key?.name === 'down') {
           historyIndex = Math.min(this.chatHistory.length, historyIndex + 1);
           value = historyIndex >= this.chatHistory.length ? '' : (this.chatHistory[historyIndex] ?? '');
+          cursorPos = value.length;
           paint();
           return;
         }
 
         if (key?.name === 'tab') {
-          const prefix = value.trim();
-          if (prefix.startsWith('/')) {
-            const match = completions.find((c) => c.startsWith(prefix));
-            if (match) {
-              value = match;
-              paint();
-            }
+          if (tabMatches.length === 0) {
+            const prefix = value.trim();
+            if (!prefix.startsWith('/')) return;
+            tabMatches = completions.filter((c) => c.startsWith(prefix));
+            tabIndex = -1;
           }
-          return;
-        }
-
-        if (key?.name === 'left' || key?.name === 'right' || key?.name === 'home' || key?.name === 'end') {
+          if (tabMatches.length > 0) {
+            tabIndex = (tabIndex + 1) % tabMatches.length;
+            value = tabMatches[tabIndex]!;
+            cursorPos = value.length;
+            paint();
+          }
           return;
         }
 
@@ -542,9 +665,16 @@ export class TerminalInput {
           return;
         }
 
-        if (chunk && chunk >= ' ') {
-          value += chunk;
-          write(chunk);
+        if (chunk) {
+          const normalized = chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+          const clean = [...normalized]
+            .filter((ch) => ch === '\n' || ch >= ' ')
+            .join('');
+          if (clean) {
+            value = value.slice(0, cursorPos) + clean + value.slice(cursorPos);
+            cursorPos += clean.length;
+            paint();
+          }
         }
       };
 

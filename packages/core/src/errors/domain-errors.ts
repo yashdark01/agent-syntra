@@ -117,3 +117,19 @@ export class CancellationError extends LLMError {
     super(message, { ...options, isRetryable: false });
   }
 }
+
+/**
+ * Thrown when a tool path would escape the configured workspace root.
+ */
+export class WorkspaceBoundaryError extends Error {
+  public readonly workspaceRoot: string;
+  public readonly attemptedPath: string;
+
+  constructor(workspaceRoot: string, attemptedPath: string) {
+    super(`Path is outside the workspace: ${attemptedPath}`);
+    this.name = 'WorkspaceBoundaryError';
+    this.workspaceRoot = workspaceRoot;
+    this.attemptedPath = attemptedPath;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}

@@ -5,12 +5,15 @@ import {
   LLMStreamEvent,
   ModelInfo,
   CancellationError,
+  ToolCall,
 } from '@syntra/core';
 
 export interface MockProviderOptions {
   id?: string;
   displayName?: string;
   fixedResponse?: string;
+  fixedToolCalls?: ToolCall[];
+  responseHandler?: (request: LLMRequest) => { content?: string; toolCalls?: ToolCall[] };
   chunkSize?: number;
   chunkDelayMs?: number;
   shouldFailWith?: Error;
@@ -21,6 +24,8 @@ export class MockLLMProvider implements LLMProvider {
   public readonly id: string;
   public readonly displayName: string;
   private fixedResponse: string;
+  private fixedToolCalls?: ToolCall[];
+  private responseHandler?: (request: LLMRequest) => { content?: string; toolCalls?: ToolCall[] };
   private chunkSize: number;
   private chunkDelayMs: number;
   private shouldFailWith?: Error;
@@ -30,6 +35,8 @@ export class MockLLMProvider implements LLMProvider {
     this.id = options.id ?? 'mock';
     this.displayName = options.displayName ?? 'Mock Provider';
     this.fixedResponse = options.fixedResponse ?? 'Syntra is ready to assist you.';
+    this.fixedToolCalls = options.fixedToolCalls;
+    this.responseHandler = options.responseHandler;
     this.chunkSize = options.chunkSize ?? 3;
     this.chunkDelayMs = options.chunkDelayMs ?? 10;
     this.shouldFailWith = options.shouldFailWith;
@@ -40,12 +47,36 @@ export class MockLLMProvider implements LLMProvider {
     this.fixedResponse = response;
   }
 
+  public setFixedToolCalls(toolCalls?: ToolCall[]): void {
+    this.fixedToolCalls = toolCalls;
+  }
+
   public setFailWith(error?: Error): void {
     this.shouldFailWith = error;
   }
 
   public setCredentialsValid(valid: boolean): void {
     this.credentialsValid = valid;
+  }
+
+  private resolveOutput(request: LLMRequest): { content: string; toolCalls?: ToolCall[] } {
+    if (this.responseHandler) {
+      const handled = this.responseHandler(request);
+      return {
+        content: handled.content ?? '',
+        toolCalls: handled.toolCalls,
+      };
+    }
+    const hasTools = Boolean(request.tools && request.tools.length > 0);
+    if (hasTools && this.fixedToolCalls && this.fixedToolCalls.length > 0) {
+      return {
+        content: '',
+        toolCalls: this.fixedToolCalls,
+      };
+    }
+    return {
+      content: this.fixedResponse,
+    };
   }
 
   public async generate(request: LLMRequest): Promise<LLMResponse> {
@@ -57,7 +88,7 @@ export class MockLLMProvider implements LLMProvider {
       throw this.shouldFailWith;
     }
 
-    const content = this.fixedResponse;
+    const { content, toolCalls } = this.resolveOutput(request);
     const inputTokens = request.messages.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0);
     const outputTokens = Math.ceil(content.length / 4);
 
@@ -70,6 +101,7 @@ export class MockLLMProvider implements LLMProvider {
         outputTokens,
         totalTokens: inputTokens + outputTokens,
       },
+      ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
     };
   }
 
@@ -90,7 +122,7 @@ export class MockLLMProvider implements LLMProvider {
 
     yield { type: 'response.started' };
 
-    const content = this.fixedResponse;
+    const { content, toolCalls } = this.resolveOutput(request);
     let accumulated = '';
     const inputTokens = request.messages.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0);
 
@@ -114,6 +146,12 @@ export class MockLLMProvider implements LLMProvider {
       }
     }
 
+    if (toolCalls && toolCalls.length > 0) {
+      for (const call of toolCalls) {
+        yield { type: 'tool.call', call };
+      }
+    }
+
     const outputTokens = Math.ceil(accumulated.length / 4);
     const usage = {
       inputTokens,
@@ -133,6 +171,7 @@ export class MockLLMProvider implements LLMProvider {
         model: request.model,
         provider: this.id,
         usage,
+        ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
       },
     };
   }

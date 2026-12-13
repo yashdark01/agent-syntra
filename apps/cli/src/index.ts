@@ -69,7 +69,6 @@ export async function main(argv: string[] = process.argv): Promise<void> {
         renderer,
         input
       );
-      process.exit(0);
     } catch (err: unknown) {
       renderer.renderError(err);
       process.exit(1);

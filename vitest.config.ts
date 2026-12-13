@@ -11,6 +11,8 @@ export default defineConfig({
       '@syntra/core': path.resolve(__dirname, 'packages/core/src'),
       '@syntra/config': path.resolve(__dirname, 'packages/config/src'),
       '@syntra/providers': path.resolve(__dirname, 'packages/providers/src'),
+      openai: path.resolve(__dirname, 'packages/providers/node_modules/openai'),
+      commander: path.resolve(__dirname, 'apps/cli/node_modules/commander'),
     },
   },
   test: {

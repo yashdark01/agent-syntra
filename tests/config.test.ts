@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { ConfigManager, AppConfigSchema, DEFAULT_CONFIG } from '@syntra/config';
+import { ConfigManager, AppConfigSchema, DEFAULT_CONFIG, isAppConfigKey } from '@syntra/config';
 
 describe('ConfigManager & AppConfigSchema', () => {
   let tempDir: string;
@@ -13,6 +13,12 @@ describe('ConfigManager & AppConfigSchema', () => {
 
   afterEach(async () => {
     await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('recognizes only known configuration keys', () => {
+    expect(isAppConfigKey('defaultProvider')).toBe(true);
+    expect(isAppConfigKey('streaming')).toBe(true);
+    expect(isAppConfigKey('unknownKey')).toBe(false);
   });
 
   it('validates a correct configuration schema', () => {

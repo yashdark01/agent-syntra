@@ -1,84 +1,137 @@
-# Syntra Architecture Overview
+# Syntra System Architecture Overview
 
-Syntra is a local-first autonomous intelligence runtime and CLI platform.
+Syntra is a **local-first autonomous agent runtime and terminal platform**. It is structured as a strict Clean Architecture monorepo so each layer has a single responsibility and zero vendor lock-in.
 
-Phase 1 provides the core foundation:
-- Modular CLI routing and interactive REPL
-- Provider-independent LLM abstraction
-- AsyncIterable-first streaming architecture
-- Centralized provider registry and vendor adapters
-- Clean separation of presentation and domain services
-- Secure credential management and runtime secret redaction
+This document walks beginners and contributors through:
+1. Package dependency rules (why inner layers never import outer layers)
+2. Complete Phase 1 + Phase 2 component diagram
+3. User journey and multi-turn streaming + tool-calling sequence diagrams
+4. Concrete JSON request/response data flow from keystroke to API and back
 
 ---
 
-## 1. High-Level Component Architecture
+## 1. Clean Architecture Dependency Rule
+
+Dependencies always point **inward**. `@syntra/core` and `@syntra/shared` know nothing about OpenAI, Anthropic, Commander.js, or terminal colors.
+
+```mermaid
+flowchart LR
+    CLI["apps/cli (@syntra/cli)\nTerminal UI, REPL, Commands"] --> Providers["packages/providers (@syntra/providers)\nVendor SDK Adapters"]
+    CLI --> Config["packages/config (@syntra/config)\nConfig & Encrypted Secrets"]
+    CLI --> Core["packages/core (@syntra/core)\nContracts, Tools, Permissions, AgentRuntime"]
+    CLI --> Shared["packages/shared (@syntra/shared)\nRetry, Redaction, Logger"]
+
+    Providers --> Core
+    Providers --> Config
+    Providers --> Shared
+    Config --> Core
+    Core --> Shared
+```
+
+Why this matters for beginners:
+- If you want to swap the terminal CLI for a desktop GUI or web server later, **`@syntra/core`, `@syntra/providers`, and `@syntra/config` do not need to change**.
+- If you want to test agent loops offline without paying for API tokens, `MockLLMProvider` implements the exact same `LLMProvider` interface as OpenAI or Anthropic.
+
+---
+
+## 2. Full Component Architecture (Phase 1 + Phase 2)
 
 ```mermaid
 flowchart TD
     subgraph Presentation ["Presentation Layer (apps/cli)"]
-        CLI["Syntra CLI (Commander.js)"]
-        Renderer["TerminalRenderer (picocolors)"]
-        Input["TerminalInput (readline/promises)"]
-        Session["ChatSession (REPL & State)"]
-        Slash["SlashCommandHandler (/help, /model, etc.)"]
+        CLI["index.ts (Commander.js Router)"]
+        Wizard["OnboardingWizard (syntra init)"]
+        ChatCmd["runChatSession (commands/chat.ts)"]
+        Session["ChatSession (REPL & History)"]
+        Slash["SlashCommandHandler (/help, /model, /provider...)"]
+        Input["TerminalInput (Raw Keypress Editor + Tab Cycling)"]
+        Renderer["TerminalRenderer (StreamingMarkdownFormatter + BoxFrame)"]
+        PermPrompt["TerminalPermissionPrompt (Interactive Approval)"]
     end
 
-    subgraph ConfigLayer ["Configuration & Security (@syntra/config & @syntra/shared)"]
+    subgraph CoreDomain ["Core Domain & Agent Runtime (@syntra/core)"]
+        Agent["AgentRuntime (Multi-turn Loop)"]
+        Dup["DuplicateCallDetector"]
+        Executor["ToolExecutor"]
+        RegistryTools["ToolRegistry (9 Builtin Tools)"]
+        PermEngine["PermissionEngine"]
+        Workspace["resolveSafeWorkspacePath (fs.realpath Boundary)"]
+        Contracts["LLMProvider / LLMRequest / LLMStreamEvent / LLMError"]
+    end
+
+    subgraph ConfigSecurity ["Config & Shared (@syntra/config & @syntra/shared)"]
         ConfigMgr["ConfigManager (~/.syntra/config.json)"]
-        Creds["CredentialStore (Env / AES-256 Storage)"]
-        Redact["Secret Redaction & Logger"]
-        RetryUtil["Retry & Backoff Utility"]
-    end
-
-    subgraph CoreDomain ["Core Domain (@syntra/core)"]
-        ProviderContract["LLMProvider Interface"]
-        DomainEvents["LLMStreamEvent Union"]
-        DomainErrors["Domain Errors (LLMError hierarchy)"]
-        NormalizedTypes["LLMMessage / LLMRequest / ModelInfo"]
+        Creds["CompositeCredentialStore (Env > AES-256-GCM File)"]
+        Retry["withRetry (Exponential Backoff + Jitter)"]
+        Redact["redactString / sanitizeMetadata"]
     end
 
     subgraph ProvidersLayer ["Provider Adapters (@syntra/providers)"]
-        Registry["ProviderRegistry"]
-        OpenAI["OpenAIProvider"]
-        Anthropic["AnthropicProvider"]
-        Gemini["GeminiProvider"]
-        Mock["MockLLMProvider"]
+        Reg["ProviderRegistry"]
+        RetryHelper["executeWithProviderRetry"]
+        OpenAICompat["openai-compatible.ts (Message & Tool Mapping)"]
+        Adapters["OpenAIProvider / GroqProvider / OllamaProvider\nAnthropicProvider / GeminiProvider / MockLLMProvider"]
     end
 
-    subgraph Vendors ["Vendor SDKs"]
-        OpenAISDK["OpenAI SDK"]
-        AnthropicSDK["@anthropic-ai/sdk"]
-        GeminiSDK["@google/genai SDK"]
-    end
-
-    CLI --> Session
-    CLI --> ConfigMgr
-    Session --> Renderer
+    CLI --> Wizard
+    CLI --> ChatCmd
+    ChatCmd --> Session
     Session --> Input
+    Session --> Renderer
     Session --> Slash
-    Session --> Registry
+    Session --> Agent
 
-    Registry --> ProviderContract
-    OpenAI -.->|implements| ProviderContract
-    Anthropic -.->|implements| ProviderContract
-    Gemini -.->|implements| ProviderContract
-    Mock -.->|implements| ProviderContract
+    Agent --> Dup
+    Agent --> Executor
+    Agent --> Reg
+    Executor --> RegistryTools
+    Executor --> PermEngine
+    PermEngine --> PermPrompt
+    RegistryTools --> Workspace
 
-    OpenAI --> OpenAISDK
-    Anthropic --> AnthropicSDK
-    Gemini --> GeminiSDK
-
-    OpenAI --> Creds
-    Anthropic --> Creds
-    Gemini --> Creds
+    Reg --> Adapters
+    Adapters --> RetryHelper
+    RetryHelper --> Retry
+    Adapters --> OpenAICompat
+    Adapters -.->|implements| Contracts
+    Adapters --> Creds
+    Wizard --> ConfigMgr
+    Wizard --> Creds
+    Renderer --> Redact
 ```
 
 ---
 
-## 2. Streaming Request Lifecycle
+## 3. User Flow: From `syntra` Launch to Autonomous Reply
 
-Syntra is streaming-first. The provider adapter yields typed stream events over an `AsyncIterable<LLMStreamEvent>`.
+```mermaid
+flowchart TD
+    Start(["User runs syntra"]) --> Configured{"config.json valid\nand active provider\nhas credentials?"}
+    Configured -->|No| Onboard["Run OnboardingWizard\nSelect providers, validate key, pick default model"]
+    Onboard --> Banner
+    Configured -->|Yes| Banner["Show Welcome Banner\n(Provider, Model, Workspace)"]
+
+    Banner --> Prompt["Wait for prompt in TerminalInput"]
+    Prompt --> CheckSlash{"Starts with / ?"}
+    CheckSlash -->|Yes| SlashCmd["Run SlashCommandHandler\n(/help, /provider, /model, /status, /clear, /exit)"]
+    SlashCmd -->|Continue| Prompt
+    SlashCmd -->|Exit| End(["Close stdin & exit 0"])
+
+    CheckSlash -->|No| UserTurn["Push user message & call AgentRuntime.streamTurn()"]
+    UserTurn --> ModelStream["Provider streams response.started, deltas, tool.call"]
+    ModelStream --> HasTools{"Model requested\ntools?"}
+    HasTools -->|No| FinishTurn["Render completion, save assistant message"]
+    FinishTurn --> Prompt
+
+    HasTools -->|Yes| CheckPerm["PermissionEngine checks risk\n(read=allow, write/execute=ask user)"]
+    CheckPerm --> RunTool["ToolExecutor runs tool inside WorkspaceBoundary"]
+    RunTool --> AppendTool["Append role='tool' result and loop back to model"]
+    AppendTool --> ModelStream
+```
+
+---
+
+## 4. End-to-End Streaming & Tool-Calling Sequence Diagram
 
 ```mermaid
 sequenceDiagram
@@ -86,80 +139,135 @@ sequenceDiagram
     actor User as Developer
     participant Input as TerminalInput
     participant Chat as ChatSession
-    participant Registry as ProviderRegistry
-    participant Adapter as LLMProvider Adapter
-    participant Vendor as Vendor API
+    participant Runtime as AgentRuntime
+    participant Provider as LLMProvider Adapter
+    participant Perm as PermissionEngine
+    participant Exec as ToolExecutor
     participant Renderer as TerminalRenderer
 
-    User->>Input: "Explain dependency injection"
+    User->>Input: "Inspect package.json and summarize"
     Input-->>Chat: prompt string
-    Chat->>Registry: get(activeProviderId)
-    Registry-->>Chat: LLMProvider instance
-    Chat->>Adapter: stream(LLMRequest)
-    Adapter->>Vendor: API Streaming Request (HTTP/2 SSE)
+    Chat->>Chat: Push { role: "user", content }
+    Chat->>Runtime: streamTurn({ provider, model, messages, tools, signal })
 
-    Vendor-->>Adapter: SSE Chunk 1
-    Adapter-->>Chat: { type: "response.started" }
-    Chat->>Renderer: renderAgentHeader()
-    Renderer->>User: ◆ Syntra
+    Runtime->>Provider: stream(LLMRequest with tools)
+    Provider-->>Runtime: { type: "response.started" }
+    Runtime-->>Chat: response.started
+    Chat->>Renderer: renderAgentHeader() -> "◆ Syntra"
 
-    loop Token Stream
-        Vendor-->>Adapter: SSE Delta Chunk
-        Adapter-->>Chat: { type: "content.delta", delta: "..." }
-        Chat->>Renderer: renderDelta(delta)
-        Renderer->>User: [Real-time text token]
+    Provider-->>Runtime: { type: "tool.call", call: { id: "c1", name: "read_file", arguments: { path: "package.json" } } }
+    Provider-->>Runtime: { type: "response.completed", response: { toolCalls: [...] } }
+
+    Runtime->>Exec: execute(call, { workspaceRoot, callId: "c1" })
+    Exec->>Perm: authorize({ toolName: "read_file", risk: "read", input })
+    Perm-->>Exec: "allow"
+    Exec-->>Runtime: { ok: true, output: "1: { \"name\": \"syntra-monorepo\"... }" }
+    Runtime-->>Chat: tool.started / tool.completed
+    Chat->>Renderer: "⚙ read_file..." -> "✓ read_file"
+
+    Runtime->>Provider: stream(messages + assistant(toolCalls) + tool(result))
+    loop Live Prose & Code Tokens
+        Provider-->>Runtime: { type: "content.delta", delta: "..." }
+        Runtime-->>Chat: content.delta
+        Chat->>Renderer: renderDelta(delta) -> live stdout / framed code
     end
-
-    Vendor-->>Adapter: Final metadata / usage
-    Adapter-->>Chat: { type: "usage", usage: { inputTokens, outputTokens } }
-    Adapter-->>Chat: { type: "response.completed", response: {...} }
+    Provider-->>Runtime: { type: "usage", usage }
+    Provider-->>Runtime: { type: "response.completed", response }
+    Runtime-->>Chat: response.completed
     Chat->>Renderer: renderCompletionEnd()
-    Chat->>Chat: Append assistant message to in-memory history
-    Renderer->>User: ❯ (Ready for next prompt)
+    Chat->>Chat: Persist assistant & tool messages in session history
 ```
 
 ---
 
-## 3. Dependency Direction & Inversion
+## 5. Step-by-Step Data Flow Example (JSON Payloads)
 
-Syntra follows **Clean Architecture** principles strictly:
+Here is how data actually looks at each boundary during the sequence above:
 
-1. **Independent Core (`@syntra/core`)**: Has zero knowledge of vendor SDKs, CLI libraries, terminal colors, or file systems. It only exports domain entities, error types, and provider interfaces.
-2. **Pluggable Providers (`@syntra/providers`)**: Implements `@syntra/core` interfaces. It depends on vendor SDKs and translates raw payloads into canonical Syntra types.
-3. **Configuration & Security (`@syntra/config`)**: Manages non-volatile storage and credentials. Implements `CredentialStore` interface with support for environment variables and encrypted local files.
-4. **Presentation (`apps/cli`)**: Orchestrates the CLI commands, interactive REPL loop, input prompting, and user formatting.
-
-No outer layer details leak inward.
-
----
-
-## 4. Error Handling & Normalization
-
-Vendor-specific error types (e.g. `OpenAI.APIError`, `Anthropic.APIError`, gRPC errors) are caught inside adapter boundaries and mapped to canonical Syntra domain errors:
-
-- `AuthenticationError` (HTTP 401)
-- `RateLimitError` (HTTP 429)
-- `ProviderUnavailableError` (HTTP 500, 502, 503, 504)
-- `ContextLengthError` (Prompt exceeds context window)
-- `InvalidRequestError` (Bad parameters)
-- `CancellationError` (Triggered via `AbortController` / `Ctrl+C`)
-
-The presentation layer formats these cleanly:
-```text
-✗ OpenAI rate limit reached.
-
-Try again later or select another provider with:
-  /provider
+### Step A — Normalized Request (`ChatSession` → `AgentRuntime` → `LLMProvider`)
+```json
+{
+  "model": "gpt-4o",
+  "messages": [
+    { "role": "user", "content": "What version is in package.json?" }
+  ],
+  "tools": [
+    {
+      "name": "read_file",
+      "description": "Read UTF-8 text contents of a file inside the workspace, with optional 1-based line slicing.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" }
+        },
+        "required": ["path"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}
 ```
-Raw vendor stack traces are suppressed in standard mode, and only displayed when `--debug` or `SYNTRA_DEBUG=true` is set.
+
+### Step B — Provider Emits Tool Request (`LLMStreamEvent`)
+```json
+{
+  "type": "tool.call",
+  "call": {
+    "id": "call_abc123",
+    "name": "read_file",
+    "arguments": { "path": "package.json" }
+  }
+}
+```
+
+### Step C — Tool Execution Result (`ToolExecutor` → `AgentRuntime`)
+```json
+{
+  "ok": true,
+  "output": "1: {\n2:   \"name\": \"syntra-monorepo\",\n3:   \"version\": \"0.1.0\"",
+  "metadata": { "path": "package.json", "startLine": 1, "endLine": 28, "totalLines": 28 }
+}
+```
+
+### Step D — Follow-Up Messages Appended for Turn 2
+`AgentRuntime` appends both the assistant's tool request and the tool result before calling `provider.stream()` again:
+```json
+[
+  { "role": "user", "content": "What version is in package.json?" },
+  {
+    "role": "assistant",
+    "content": "",
+    "toolCalls": [
+      { "id": "call_abc123", "name": "read_file", "arguments": { "path": "package.json" } }
+    ]
+  },
+  {
+    "role": "tool",
+    "name": "read_file",
+    "toolCallId": "call_abc123",
+    "content": "1: {\n2:   \"name\": \"syntra-monorepo\",\n3:   \"version\": \"0.1.0\"..."
+  }
+]
+```
+
+### Step E — Final Completion (`LLMStreamEvent`)
+```json
+{
+  "type": "response.completed",
+  "response": {
+    "content": "The version in `package.json` is `0.1.0`.",
+    "model": "gpt-4o",
+    "provider": "openai",
+    "usage": { "inputTokens": 240, "outputTokens": 18, "totalTokens": 258 }
+  }
+}
+```
 
 ---
 
-## 5. Cancellation Architecture
+## 6. Error Handling & Cancellation
 
-When the user triggers `Ctrl+C` during an active generation:
-1. `ChatSession` invokes `abort()` on the active `AbortController`.
-2. The `AbortSignal` propagates through the provider adapter to the vendor HTTP client.
-3. The streaming generator catches the abortion, emits or throws a `CancellationError`.
-4. `TerminalRenderer` displays `Generation cancelled.` and returns cleanly to prompt `❯ `.
-5. The session remains alive; pressing `Ctrl+C` on an empty prompt exits the session cleanly.
+- **Normalized Domain Errors (`@syntra/core`)**: Vendor SDK exceptions are caught inside each adapter (`mapError()`) and mapped to `AuthenticationError` (`401`), `RateLimitError` (`429`, `isRetryable: true`), `ProviderUnavailableError` (`5xx` / connection refused, `isRetryable: true`), `ContextLengthError` (`400`), `InvalidRequestError` (`400`/`404`), or `CancellationError`.
+- **Automatic Retries**: `executeWithProviderRetry` retries transient `429` / `5xx` errors before streaming begins (up to `3` attempts with exponential backoff and jitter).
+- **Turn Rollback**: When `Ctrl+C` aborts an in-flight request OR a provider throws an error before completing, `ChatSession.dropUnansweredUserTurn()` removes the trailing unanswered `user` message so subsequent prompts never produce invalid `[user, user]` sequences.
+- **Secret Redaction**: `redactString()` masks recognizable keys (`sk-`, `sk-ant-`, `AIzaSy`, `gsk_`, `Bearer ...`) in error output and `--debug` stack traces.

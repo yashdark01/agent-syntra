@@ -84,8 +84,9 @@ export class SlashCommandHandler {
       }
 
       case 'status': {
+        const statusProvider = this.registry.get(context.activeProviderId);
         this.renderer.renderStatus({
-          provider: context.activeProviderId,
+          provider: statusProvider.displayName,
           model: context.activeModelId,
           workspace: context.workspaceDir,
           messageCount: context.messages.length,
@@ -216,19 +217,31 @@ export class SlashCommandHandler {
     context.setActiveProvider(providerId);
     const selProvider = this.registry.get(providerId);
     const models = await selProvider.listModels();
-    if (models[0]) {
-      context.setActiveModel(models[0].id);
+    const retained = models.find((model) => model.id === context.activeModelId);
+    const nextModel = retained?.id ?? models[0]?.id;
+    if (nextModel) {
+      context.setActiveModel(nextModel);
+    }
+    try {
       await this.configManager.updateConfig({
         defaultProvider: providerId,
-        defaultModel: models[0].id,
+        ...(nextModel ? { defaultModel: nextModel } : {}),
       });
+    } catch (err: unknown) {
+      this.renderer.renderError(err);
+      return;
     }
     this.renderer.renderSuccess(`Provider ${selProvider.displayName} · ${context.activeModelId}`);
   }
 
   private async switchModel(context: SlashContext, modelId: string): Promise<void> {
     context.setActiveModel(modelId);
-    await this.configManager.updateConfig({ defaultModel: modelId });
+    try {
+      await this.configManager.updateConfig({ defaultModel: modelId });
+    } catch (err: unknown) {
+      this.renderer.renderError(err);
+      return;
+    }
     this.renderer.renderSuccess(`Model ${modelId}`);
   }
 }
